@@ -1,6 +1,7 @@
 //! Smooth Files — standalone native Windows 11 companion explorer.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod background;
 mod cli;
 mod context_menu;
 mod files_uia;
@@ -62,6 +63,64 @@ fn main() -> ExitCode {
             println!("smooth-files {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        cli::Cli::Background(folder) => {
+            if let Some(existing) = background::find_daemon() {
+                background::signal_show(existing);
+                return ExitCode::SUCCESS;
+            }
+            let lang = default_lang();
+            if smooth_core::i18n::find(&lang).is_none() {
+                smooth_core::i18n::set_language("en");
+            } else {
+                smooth_core::i18n::set_language(&lang);
+            }
+            let folder = match folder {
+                Some(p) => p,
+                None => match home() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        attach_console();
+                        eprintln!("smooth-files: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+            };
+            let _queue = unsafe {
+                use windows::Win32::System::WinRT::*;
+                if let Err(e) = RoInitialize(RO_INIT_SINGLETHREADED) {
+                    attach_console();
+                    eprintln!("smooth-files: COM init failed: {e}");
+                    return ExitCode::from(1);
+                }
+                let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+                match CreateDispatcherQueueController(opts) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        attach_console();
+                        eprintln!("smooth-files: dispatcher init failed: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            };
+            match host::run_mode(folder, true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    attach_console();
+                    eprintln!("smooth-files: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        cli::Cli::Quit => {
+            let code = match background::find_daemon() {
+                Some(hwnd) => {
+                    background::signal_quit(hwnd);
+                    0
+                }
+                None => 1,
+            };
+            ExitCode::from(code)
+        }
         cli::Cli::Render(a) => {
             if let Err(e) = render::run(&a) {
                 attach_console();
@@ -107,7 +166,7 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            match host::run(folder) {
+            match host::run_mode(folder, false) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     attach_console();

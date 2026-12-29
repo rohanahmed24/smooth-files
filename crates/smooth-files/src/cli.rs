@@ -29,12 +29,14 @@ pub enum Cli {
     Help,
     Version,
     Open(Option<PathBuf>),
+    Background(Option<PathBuf>),
+    Quit,
     Render(RenderArgs),
 }
 
 pub fn usage() -> &'static str {
     "Smooth Files — standalone companion file explorer for Smooth\n\n\
-     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette]\n\n\
+     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --background [folder]\n  smooth-files.exe --quit\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette]\n\n\
      With no folder, Home opens. A folder may be an absolute native path, a UNC path, or a file:/// URI.\n\
      Exit codes: 0 ok, 1 runtime error, 2 invalid arguments."
 }
@@ -242,6 +244,22 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
     match first.as_ref() {
         "-h" | "--help" | "/?" => Ok(Cli::Help),
         "--version" | "-V" => Ok(Cli::Version),
+        "--quit" => {
+            if args.len() != 1 {
+                return Err("--quit takes no arguments".into());
+            }
+            Ok(Cli::Quit)
+        }
+        "--background" => {
+            if args.len() > 2 {
+                return Err("--background takes at most one folder".into());
+            }
+            let folder = match args.get(1) {
+                Some(arg) => Some(parse_folder_arg(arg)?),
+                None => None,
+            };
+            Ok(Cli::Background(folder))
+        }
         "--render" => parse_render(&args[1..]).map(Cli::Render),
         x if x.starts_with('-') => Err(format!("Unknown option: {x}")),
         _ => {
@@ -326,5 +344,14 @@ mod tests {
         assert!(parse(["--render", "out.png", "--lang", "xx"].map(os)).is_err());
         assert!(parse(["--render", "--theme", "dark"].map(os)).is_err());
         assert!(parse(["--render", "out.png", "--menu", "other"].map(os)).is_err());
+    }
+
+    #[test]
+    fn background_and_quit_parse() {
+        assert_eq!(parse(["--background"].map(os)).unwrap(), Cli::Background(None));
+        assert_eq!(parse(["--background", r"C:\Temp\Fixture"].map(os)).unwrap(), Cli::Background(Some(PathBuf::from(r"C:\Temp\Fixture"))));
+        assert_eq!(parse(["--quit"].map(os)).unwrap(), Cli::Quit);
+        assert!(parse(["--background", r"C:\a", r"C:\b"].map(os)).is_err());
+        assert!(parse(["--quit", "now"].map(os)).is_err());
     }
 }

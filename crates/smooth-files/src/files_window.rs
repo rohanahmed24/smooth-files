@@ -53,6 +53,13 @@ pub enum FilesEvent {
     Key(u16, bool),
     Char(char),
     ClipboardChanged,
+    BackgroundHotkey,
+    BackgroundQuit,
+}
+
+/// Queue a daemon/window event for the host message pump without touching UI state from a hook.
+pub(crate) fn push_host_event(event: FilesEvent) {
+    QUEUE.with_borrow_mut(|q| q.push_back((0, event)));
 }
 
 thread_local! {
@@ -505,6 +512,45 @@ impl FilesWindow {
 
     /// Open or reuse the persistent window and show a folder. Repeated navigation cancels the active listing and
     /// keeps only the latest pending request.
+    pub fn hide(&mut self) {
+        if self.hwnd != 0 {
+            CLOSE_SENT.set(false);
+            unsafe {
+                let _ = ShowWindow(util::hwnd(self.hwnd), SW_HIDE);
+            }
+        }
+    }
+
+    /// Bring an already-created warm window forward without reloading its folder.
+    /// The Win+E hotkey arrives from a resident background process, so Windows needs the
+    /// foreground thread's input queue attached before SetForegroundWindow is honoured.
+    pub fn present(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = util::hwnd(self.hwnd);
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+            let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur_tid && windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+            if attached {
+                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        self.focus();
+        push(util::hwnd(self.hwnd), FilesEvent::Active(true));
+    }
+
     pub fn show(&mut self, folder: PathBuf, select: Option<PathBuf>) {
         if self.hwnd == 0 {
             return;
@@ -704,6 +750,14 @@ impl Drop for FilesWindow {
 }
 
 pub fn open(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State, link: Link) -> Result<FilesWindow> {
+    open_impl(folder, select, gfx, st, link, true)
+}
+
+pub fn open_hidden(folder: PathBuf, gfx: Rc<Gfx>, st: &State, link: Link) -> Result<FilesWindow> {
+    open_impl(folder, None, gfx, st, link, false)
+}
+
+fn open_impl(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State, link: Link, show: bool) -> Result<FilesWindow> {
     register()?;
     unsafe {
         let mut p = POINT::default();
@@ -787,9 +841,11 @@ pub fn open(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State, 
                 };
                 smooth_platform::clipboard::watch(hwnd_isize);
                 jobs::files_places(&win.link, session);
-                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                let _ = UpdateWindow(hwnd);
-                win.focus();
+                if show {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                    let _ = UpdateWindow(hwnd);
+                    win.focus();
+                }
                 win.request(folder, select);
                 if let Err(e) = win.repaint(st) {
                     win.close();

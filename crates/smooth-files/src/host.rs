@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use windows::core::*;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -24,9 +25,12 @@ pub struct Host {
     files_op_seq: u64,
     files_op_window: u64,
     quitting: bool,
+    background: bool,
+    daemon_hwnd: isize,
+    daemon_hook: Option<HHOOK>,
 }
 
-pub fn run(folder: PathBuf) -> Result<()> {
+pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -37,11 +41,33 @@ pub fn run(folder: PathBuf) -> Result<()> {
     gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::zero());
     gfx.shared.set_family("Segoe UI Variable Display");
     let st = State::new();
-    let mut host = Host { gfx, st, link: link.clone(), files: None, files_cut: None, files_paste_seq: None, files_op_seq: 0, files_op_window: 0, quitting: false };
-    host.open(folder)?;
+    let mut host =
+        Host { gfx, st, link: link.clone(), files: None, files_cut: None, files_paste_seq: None, files_op_seq: 0, files_op_window: 0, quitting: false, background, daemon_hwnd: 0, daemon_hook: None };
+    if background {
+        let daemon = crate::background::create_daemon()?;
+        let hook = crate::background::install_hook(daemon)?;
+        host.daemon_hwnd = daemon.0 as isize;
+        host.daemon_hook = Some(hook);
+        if let Err(e) = host.open_hidden(folder) {
+            crate::background::uninstall_hook(hook);
+            let _ = unsafe { DestroyWindow(daemon) };
+            let _ = unsafe { DestroyWindow(host_hwnd) };
+            host.gfx.trim();
+            util::give_back();
+            return Err(e);
+        }
+    } else {
+        host.open(folder)?;
+    }
     host.pump(rx)?;
     if let Some(mut w) = host.files.take() {
         w.close();
+    }
+    if let Some(hook) = host.daemon_hook.take() {
+        crate::background::uninstall_hook(hook);
+    }
+    if host.daemon_hwnd != 0 {
+        let _ = unsafe { DestroyWindow(HWND(host.daemon_hwnd as *mut _)) };
     }
     let _ = unsafe { DestroyWindow(host_hwnd) };
     host.gfx.trim();
@@ -54,6 +80,22 @@ impl Host {
         let w = crate::files_window::open(folder, None, self.gfx.clone(), &self.st, self.link.clone())?;
         self.files = Some(w);
         Ok(())
+    }
+
+    fn open_hidden(&mut self, folder: PathBuf) -> Result<()> {
+        let w = crate::files_window::open_hidden(folder, self.gfx.clone(), &self.st, self.link.clone())?;
+        self.files = Some(w);
+        Ok(())
+    }
+
+    fn background_hotkey(&mut self) {
+        if let Some(w) = self.files.as_mut() {
+            w.present();
+            return;
+        }
+        if let Some(w) = self.files.as_mut() {
+            w.present();
+        }
     }
 
     fn pump(&mut self, rx: Receiver<Msg>) -> Result<()> {
@@ -117,17 +159,33 @@ impl Host {
     }
 
     fn on_event(&mut self, h: isize, e: E) {
+        if h == 0 || (self.daemon_hwnd != 0 && h == self.daemon_hwnd) {
+            match e {
+                E::BackgroundHotkey => self.background_hotkey(),
+                E::BackgroundQuit => {
+                    self.quitting = true;
+                }
+                _ => {}
+            }
+            return;
+        }
         if !self.files.as_ref().is_some_and(|w| w.hwnd() == h) {
             return;
         }
         match e {
             E::Close => {
-                if let Some(mut w) = self.files.take() {
-                    w.close();
+                if self.background {
+                    if let Some(w) = self.files.as_mut() {
+                        w.hide();
+                    }
+                } else {
+                    if let Some(mut w) = self.files.take() {
+                        w.close();
+                    }
+                    self.gfx.trim();
+                    util::give_back();
+                    self.quitting = true;
                 }
-                self.gfx.trim();
-                util::give_back();
-                self.quitting = true;
             }
             E::Size(..) | E::Dpi(_) => {
                 if let Some(w) = self.files.as_mut() {
@@ -175,6 +233,7 @@ impl Host {
                 }
             }
             E::Release(..) => {}
+            E::BackgroundHotkey | E::BackgroundQuit => {}
             E::ClipboardChanged => {
                 self.refresh_clipboard_capability();
                 self.sync_files_cut();
