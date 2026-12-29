@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod clipboard;
+pub mod fastcopy;
 pub mod fileops;
 pub mod folder;
 pub mod image;

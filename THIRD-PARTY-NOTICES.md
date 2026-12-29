@@ -14,6 +14,12 @@ Files.
   interaction patterns, and undo/redo history modelling. Smooth Files
   implements these independently in Rust with its own data model, D2D/DWrite
   rendering, Fluent/glass surfaces, UIA tree, and locale bundles.
+- Fast-transfer reference: `crates/rf-win/src/fastcopy.rs` at commit
+  `e06a4fde1c45f37cc6fa238d356e009ce962fb2f` informed the design patterns for adaptive worker-count selection,
+  large-file-first scheduling, `CopyFile2` progress/cancel callbacks, sibling
+  staging files for atomic replacement, and shell fallback for reparse points.
+  Smooth Files' `files-platform::fastcopy` implementation is original Rust and
+  does not copy RustyFiles code, branding, icons, fonts, themes, or assets.
 - Licence: MIT (full text below). MIT is compatible with distribution of the
   combined work under GPL-3.0-only; this notice must be preserved.
 
