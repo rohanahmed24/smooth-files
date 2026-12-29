@@ -8,7 +8,7 @@ Extracted from `https://github.com/fursonek/smooth` at branch `feat/smooth-files
 
 Imported upstream GPL-3.0-only work (verbatim or extracted): `crates/files-core/src/files/*`, `crates/files-core/src/{date,i18n}.rs`, the 40 present locale data files in `crates/files-core/src/lang/*`, `crates/platform/src/{folder,fileops}.rs`, CF_HDROP/DropEffect clipboard behaviour, `crates/shell/src/files_{view,window,uia}.rs`, and minimal supporting slices of core colour and platform clipboard helpers.
 
-New standalone GPL-3.0-only work: `crates/files-core/src/{lib,config}.rs`, `crates/files-platform/src/{lib,stats}.rs`, `crates/smooth-files/src/{main,host,cli,jobs,state,render,win,ui}.rs`, the standalone Cargo manifests and README. `crates/files-platform/src/util.rs` is a Files-only subset rewritten from upstream utility helpers (registry-write, process-inspection and shell services removed). Smooth Files modifies imported Files modules for standalone use: new crate names, standalone host/CLI, stripped shell features, and a separate file-manager window lifecycle.
+New standalone GPL-3.0-only work: `crates/files-core/src/{lib,config}.rs`, `crates/files-platform/src/{lib,stats}.rs`, `crates/smooth-files/src/{main,host,cli,jobs,state,render,win,ui,context_menu}.rs`, `crates/smooth-files/build.rs`, `crates/smooth-files/res/{smooth-files.ico,make_icon.py}`, the standalone Cargo manifests and README. `crates/files-platform/src/util.rs` is a Files-only subset rewritten from upstream utility helpers (registry-write, process-inspection and shell services removed). Smooth Files modifies imported Files modules for standalone use: new crate names, standalone host/CLI, stripped shell features, and a separate file-manager window lifecycle.
 
 Change notice for modified/extracted GPL files:
 
@@ -29,4 +29,4 @@ Smooth Files is distributed under the GNU General Public License, version 3 only
 
 ## Assets
 
-Smooth Files uses its own name and executable (`smooth-files.exe`). It does not reuse the upstream `smooth.ico` asset. The Milestone A build does not embed a custom icon resource; no third-party fonts, images, weather data, or icon packs are bundled. Text shaping uses the operating system's DirectWrite fonts.
+Smooth Files uses its own name, executable (`smooth-files.exe`) and original icon (`crates/smooth-files/res/smooth-files.ico`, generated deterministically by `res/make_icon.py`; multi-size 16–256 px). It does not reuse the upstream `smooth.ico` asset. No third-party fonts, images, weather data, or icon packs are bundled. Text shaping uses the operating system's DirectWrite fonts.
