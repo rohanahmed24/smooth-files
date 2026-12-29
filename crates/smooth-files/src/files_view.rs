@@ -1377,7 +1377,8 @@ impl FilesView {
             return Outcome::Changed;
         }
         for tab in self.tab_boxes(w) {
-            if tab.close.contains(x, y) {
+            let pinned = self.workspace.active_pane().tabs.get(tab.index).is_some_and(|t| t.pinned);
+            if !pinned && tab.close.contains(x, y) {
                 return self.close_workspace_tab(tab.index);
             }
             if tab.rect.contains(x, y) {
@@ -2383,21 +2384,20 @@ impl FilesView {
             };
             let mut text_x = r.x + 12.0;
             if tab.pinned {
-                let badge = rect(r.x + 9.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
-                p.fill(badge, 4.0, if is_active && self.high_contrast { pal.on_accent.alpha(0.24) } else { pal.accent.alpha(if self.high_contrast { 1.0 } else { 0.16 }) });
+                let pin_area = rect(r.x + 10.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
                 let pin_color = if is_active && self.high_contrast { pal.on_accent } else { pal.accent.alpha(0.92) };
-                p.icon(g::PIN, badge, 9.0, pin_color);
+                p.icon(g::PIN, pin_area, 9.0, pin_color);
                 text_x = r.x + 27.0;
             }
-            let max_w = (r.x + r.w - 28.0 - text_x).max(0.0);
+            let close_reserve = if tab.pinned { 10.0 } else { 28.0 };
+            let max_w = (r.x + r.w - close_reserve - text_x).max(0.0);
             let label = fit_text(p, &tab.title, 12.5, if is_active { 600 } else { 450 }, max_w);
             p.text(&label, rect(text_x, r.y, max_w, r.h), TextStyle { size: 12.5, weight: if is_active { 600 } else { 450 }, align: Align::Left, color: title_color, wrap: false });
             if is_active {
-                let label_w = p.measure(&label, 12.5, 600);
-                let accent_w = label_w.clamp(10.0, 36.0).min(max_w.max(0.0));
-                p.fill(rect(text_x, r.y + r.h - 5.0, accent_w, 2.0), 1.0, if self.high_contrast { pal.on_accent } else { pal.accent.alpha(0.86) });
+                let bar_w = (r.w - 24.0).max(0.0);
+                p.fill(rect(r.x + 12.0, r.y + r.h - 2.0, bar_w, 2.0), 1.0, if self.high_contrast { pal.on_accent } else { pal.accent });
             }
-            if is_active || hot {
+            if !tab.pinned && (is_active || hot) {
                 let c = tab_box.close;
                 let close_hot = self.hover.is_some_and(|(mx, my)| c.contains(mx, my));
                 if close_hot {
@@ -2503,19 +2503,14 @@ impl FilesView {
         }
         let active = index == active_pane;
         if active {
-            p.fill(pane, 8.0, skin.canvas);
-            let hair = rect(pane.x + 10.0, pane.y, (pane.w - 20.0).max(0.0), 1.5);
-            p.fill(hair, 0.8, if self.high_contrast { pal.accent } else { pal.accent.alpha(0.68) });
+            // Single integrated 2px accent hairline attached to the active pane's top edge.
+            p.fill(rect(pane.x + 10.0, pane.y, (pane.w - 20.0).max(0.0), 2.0), 1.0, if self.high_contrast { pal.accent } else { pal.accent.alpha(0.86) });
         }
-        let header = rect(pane.x + 10.0, pane.y + 12.0, (pane.w - 20.0).max(0.0), 34.0);
-        p.fill(header, 8.0, if active { skin.recessed } else { skin.chrome.alpha(if pal.dark { 0.55 } else { 0.70 }) });
-        p.stroke(header, 8.0, if active { 1.5 } else { 1.0 }, if active { pal.accent.alpha(if self.high_contrast { 1.0 } else { 0.78 }) } else { skin.border });
-        let path_text = fit_text(p, &path.display().to_string(), 12.5, if active { 600 } else { 450 }, (header.w - 24.0).max(0.0));
-        p.text(
-            &path_text,
-            rect(header.x + 12.0, header.y, header.w - 24.0, header.h),
-            TextStyle { size: 12.5, weight: if active { 600 } else { 450 }, align: Align::Left, color: if active { pal.text } else { pal.dim }, wrap: false },
-        );
+        let header = rect(pane.x + 12.0, pane.y + 8.0, (pane.w - 24.0).max(0.0), 30.0);
+        let crumb = breadcrumb_label(path);
+        let path_text = fit_text(p, &crumb, 12.5, if active { 600 } else { 450 }, header.w);
+        p.text(&path_text, header, TextStyle { size: 12.5, weight: if active { 600 } else { 450 }, align: Align::Left, color: if active { pal.text } else { pal.dim }, wrap: false });
+        p.fill(rect(pane.x + 10.0, pane.y + 42.0, (pane.w - 20.0).max(0.0), 1.0), 0.0, skin.line);
 
         let col_y = pane.y + 52.0;
         let left = pane.x + 12.0;
@@ -2542,12 +2537,24 @@ impl FilesView {
             let is_selected = selected.is_some_and(|s| s == entry.path.as_path());
             let is_hover = self.hover.is_some_and(|(mx, my)| row.contains(mx, my));
             if is_selected {
-                p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
-                p.fill(rect(row.x + 3.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, if self.high_contrast { pal.on_accent } else { pal.accent });
+                if active {
+                    p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
+                    p.fill(rect(row.x + 3.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, if self.high_contrast { pal.on_accent } else { pal.accent });
+                } else {
+                    let (fill, marker) = if self.high_contrast {
+                        (pal.raised, pal.line)
+                    } else if pal.dark {
+                        (rgb(0x2B2E34), rgb(0x8B919C))
+                    } else {
+                        (rgb(0xE8E9EC), rgb(0x7D838D))
+                    };
+                    p.fill(row, 6.0, fill);
+                    p.fill(rect(row.x + 3.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, marker);
+                }
             } else if is_hover {
                 p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
             }
-            let on_selected = is_selected && self.high_contrast;
+            let on_selected = is_selected && self.high_contrast && active;
             let text_color = if on_selected {
                 pal.on_accent
             } else if is_selected {
@@ -2678,6 +2685,8 @@ impl FilesView {
                 } else {
                     rgb(0x1F5FDB)
                 }
+            } else if pal.dark {
+                rgb(0x7CC4FA)
             } else {
                 pal.accent
             };
@@ -2687,6 +2696,38 @@ impl FilesView {
                 paint_keycap(p, rect(x, row.y + 9.0, keycap_w, 24.0), spec.shortcut, if focused && self.high_contrast { pal.on_accent } else { pal.dim }, pal, self.high_contrast);
             }
         }
+    }
+}
+
+fn breadcrumb_label(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                let mut text = prefix.as_os_str().to_string_lossy().to_string();
+                if !text.ends_with('\\') {
+                    text.push('\\');
+                }
+                parts.push(text);
+            }
+            std::path::Component::RootDir => {
+                if let Some(last) = parts.last_mut() {
+                    if !last.ends_with('\\') {
+                        last.push('\\');
+                    }
+                } else {
+                    parts.push("\\".into());
+                }
+            }
+            std::path::Component::ParentDir => parts.push("..".into()),
+            std::path::Component::Normal(name) => parts.push(name.to_string_lossy().to_string()),
+            std::path::Component::CurDir => {}
+        }
+    }
+    if parts.is_empty() {
+        path.display().to_string()
+    } else {
+        parts.join(" › ")
     }
 }
 

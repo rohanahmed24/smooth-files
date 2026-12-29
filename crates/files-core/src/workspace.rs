@@ -75,7 +75,7 @@ impl PaneState {
         self.active
     }
     pub fn close_tab(&mut self, index: usize) -> Option<Tab> {
-        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() || self.tabs[index].pinned {
             return None;
         }
         let removed = self.tabs.remove(index);
@@ -977,6 +977,19 @@ mod tests {
         assert!(ws.close_tab(0).is_none());
         assert_eq!(ws.active_pane().tabs.len(), 1);
         assert_eq!(ws.active_tab().title, r"C:\");
+    }
+
+    #[test]
+    fn pinned_tab_cannot_be_closed_until_unpinned() {
+        let mut ws = Workspace::new(path(r"C:\Projects\smooth"));
+        ws.open_tab(path(r"C:\Projects\design"));
+        ws.pin_tab(0, true);
+        ws.activate_tab(0);
+        assert!(ws.close_tab(0).is_none(), "Ctrl+W / close hit must not close a pinned tab");
+        assert_eq!(ws.active_pane().tabs.len(), 2);
+        assert!(ws.toggle_pin(0));
+        assert!(ws.close_tab(0).is_some());
+        assert_eq!(ws.active_tab().title, "design");
     }
 
     #[test]
