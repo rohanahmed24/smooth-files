@@ -468,6 +468,95 @@ fn place(name: &str) -> Option<usize> {
 pub fn detect(name: &str) -> &'static str {
     LOCALES[place(name).unwrap_or(SOURCE)].code
 }
+/// Map a Windows UI LangID (as returned by `GetUserDefaultUILanguage`) to the closest bundled
+/// locale. Regional variants share a primary language id; unknown languages fall back to English.
+pub fn from_langid(langid: u16) -> &'static str {
+    let primary = langid & 0x03ff;
+    let sub = (langid >> 10) & 0x3f;
+    let code = match primary {
+        0x01 => "ar",
+        0x02 => "bg",
+        0x03 => "ca",
+        0x04 => {
+            // Chinese: PRC/Singapore → Simplified; Taiwan/Hong Kong/Macau → Traditional.
+            if matches!(sub, 0x01 | 0x03 | 0x05 | 0x06) {
+                "zh-tw"
+            } else {
+                "zh-cn"
+            }
+        }
+        0x05 => "cs",
+        0x06 => "da",
+        0x07 => "de",
+        0x08 => "el",
+        0x0a => "es",
+        0x0b => "fi",
+        0x0c => "fr",
+        0x0e => "hu",
+        0x10 => "it",
+        0x11 => "ja",
+        0x12 => "ko",
+        0x13 => "nl",
+        0x14 => "nb",
+        0x15 => "pl",
+        0x16 => "pt",
+        0x18 => "ro",
+        0x19 => "ru",
+        0x1a => {
+            // Croatian uses the neutral primary with sublanguage 1; other sub-languages are Serbian.
+            if sub == 0x01 {
+                "hr"
+            } else {
+                "sr"
+            }
+        }
+        0x1b => "sk",
+        0x1d => "sv",
+        0x1e => "th",
+        0x1f => "tr",
+        0x21 => "id",
+        0x22 => "uk",
+        0x24 => "sl",
+        0x25 => "et",
+        0x26 => "lv",
+        0x27 => "lt",
+        0x29 => "fa",
+        0x2a => "vi",
+        0x39 => "hi",
+        0x3f => "kk",
+        0x45 => "bn",
+        _ => return LOCALES[SOURCE].code,
+    };
+    LOCALES.iter().find(|l| l.code == code).map_or(LOCALES[SOURCE].code, |l| l.code)
+}
+
+#[cfg(test)]
+mod language_id_tests {
+    use super::*;
+
+    #[test]
+    fn windows_langid_maps_to_bundled_locale() {
+        assert_eq!(from_langid(0x0409), "en");
+        assert_eq!(from_langid(0x0407), "de");
+        assert_eq!(from_langid(0x0419), "ru");
+        assert_eq!(from_langid(0x0426), "lv");
+        assert_eq!(from_langid(0x0845), "bn");
+        assert_eq!(from_langid(0x0445), "bn");
+        assert_eq!(from_langid(0x041f), "tr");
+        assert_eq!(from_langid(0x0422), "uk");
+        assert_eq!(from_langid(0x041d), "sv");
+        assert_eq!(from_langid(0x0804), "zh-cn");
+        assert_eq!(from_langid(0x0404), "zh-tw");
+        assert_eq!(from_langid(0x0c04), "zh-tw");
+        assert_eq!(from_langid(0x041a), "hr");
+        assert_eq!(from_langid(0x081a), "sr");
+        assert_eq!(from_langid(0x0415), "pl");
+        assert_eq!(from_langid(0x3f), "kk");
+        assert_eq!(from_langid(0x0000), "en");
+        assert_eq!(from_langid(0x9999), "en");
+    }
+}
+
 /// The languages somebody has a keyboard for, one bit for each.
 static TYPED: AtomicU64 = AtomicU64::new(0);
 

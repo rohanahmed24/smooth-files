@@ -77,6 +77,23 @@ pub fn explore(path: &Path, select: Option<&Path>) -> bool {
     unsafe { ShellExecuteW(None, w!("open"), PCWSTR(exe.as_ptr()), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL).0 as isize > 32 }
 }
 
+/// Launch Windows Terminal at `folder`, falling back to a PowerShell window whose process working
+/// directory is already `folder` (so no path is ever interpolated into a command string).
+pub fn open_terminal(folder: &Path) -> bool {
+    use std::process::Command;
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let wt = local.as_ref().map(|p| p.join("Microsoft\\WindowsApps\\wt.exe")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("wt.exe"));
+    if Command::new(&wt).arg("-d").arg(folder).spawn().is_ok() {
+        return true;
+    }
+    Command::new("powershell.exe").args(["-NoLogo", "-NoExit"]).current_dir(folder).spawn().is_ok()
+}
+
+/// Windows UI language id, used only to choose a bundled locale; pure mapping lives in `files-core`.
+pub fn ui_language_id() -> u16 {
+    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() }
+}
+
 pub fn high_contrast() -> bool {
     let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
     let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as _), Default::default()).is_ok() };

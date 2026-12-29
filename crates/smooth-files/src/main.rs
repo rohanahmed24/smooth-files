@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cli;
+mod context_menu;
 mod files_uia;
 mod files_view;
 mod files_window;
@@ -31,7 +32,12 @@ fn home() -> Result<PathBuf, String> {
 }
 
 fn default_lang() -> String {
-    std::env::var("SMOOTH_FILES_LANG").unwrap_or_else(|_| "en".into())
+    if let Ok(over) = std::env::var("SMOOTH_FILES_LANG") {
+        if let Some(l) = smooth_core::i18n::find(&over) {
+            return l.code.to_owned();
+        }
+    }
+    smooth_core::i18n::from_langid(smooth_platform::util::ui_language_id()).to_owned()
 }
 
 fn main() -> ExitCode {
