@@ -20,7 +20,7 @@ pub struct TransferRequest {
 pub fn dispatch(request: TransferRequest, control: Arc<TransferControl>, progress: Option<ProgressFn>, on_planned: impl FnOnce(Vec<Conflict>)) -> Result<TransferReceipt, String> {
     let plan = fastcopy::plan(&request.sources, &request.destination, request.mode, ConflictChoice::KeepBoth)?;
     on_planned(plan.conflicts.clone());
-    let mut receipt = fastcopy::execute(&plan, &TransferOptions { verify: VerifyMode::Off, threads: None, progress, control: control.clone() })?;
+    let mut receipt = fastcopy::execute(&plan, &TransferOptions { verify: VerifyMode::Off, threads: None, progress, control: control.clone(), ..Default::default() })?;
     if !receipt.shell_fallback.is_empty() {
         let pairs: Vec<(PathBuf, PathBuf)> = if receipt.fallback_pairs.is_empty() {
             receipt.shell_fallback.iter().filter_map(|s| s.file_name().map(|n| (s.clone(), request.destination.join(n)))).collect()

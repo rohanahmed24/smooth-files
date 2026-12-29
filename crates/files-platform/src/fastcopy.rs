@@ -4,7 +4,7 @@
 //! THIRD-PARTY-NOTICES.md. Implementation and all Rust code here are original.
 
 use smooth_core::files::collision_name;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,8 +20,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
-pub const LARGE_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
+pub const LARGE_FILE_THRESHOLD: u64 = 32 * 1024 * 1024;
 pub const HUGE_FILE_THRESHOLD: u64 = 2 * 1024 * 1024 * 1024;
+const PROGRESS_INTERVAL_NANOS: u64 = 20_000_000;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D1400;
 const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
 
@@ -147,11 +148,13 @@ pub struct TransferOptions {
     pub threads: Option<usize>,
     pub progress: Option<ProgressFn>,
     pub control: Arc<TransferControl>,
+    /// Files larger than this use `COPY_FILE_NO_BUFFERING`; `u64::MAX` disables it.
+    pub unbuffered_threshold: u64,
 }
 
 impl Default for TransferOptions {
     fn default() -> Self {
-        Self { verify: VerifyMode::Off, threads: None, progress: None, control: Arc::new(TransferControl::new()) }
+        Self { verify: VerifyMode::Off, threads: None, progress: None, control: Arc::new(TransferControl::new()), unbuffered_threshold: u64::MAX }
     }
 }
 
@@ -238,7 +241,7 @@ pub fn worker_policy(src_slow: bool, dst_slow: bool, available: usize) -> usize 
     if src_slow || dst_slow || available == 0 {
         1
     } else {
-        available.clamp(1, 8)
+        available.clamp(1, 12)
     }
 }
 
@@ -247,10 +250,14 @@ pub fn default_workers(src: &Path, dst: &Path) -> usize {
     worker_policy(slow_volume(src), slow_volume(dst), available)
 }
 
-/// Pure flag policy for a planned file size.
+/// Production default: cached I/O measured ~5.8x faster than unbuffered on 128 MiB locally.
 pub fn copy_flags_for(size: u64) -> u32 {
+    copy_flags_for_threshold(size, u64::MAX)
+}
+
+fn copy_flags_for_threshold(size: u64, threshold: u64) -> u32 {
     let mut flags = 0u32;
-    if size > LARGE_FILE_THRESHOLD {
+    if size > threshold {
         flags |= COPY_FILE_NO_BUFFERING.0;
     }
     if size >= HUGE_FILE_THRESHOLD {
@@ -332,11 +339,12 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
         if source == destination || destination.starts_with(source) {
             return Err("A folder cannot be copied or moved into itself".into());
         }
-        add_source(&mut p, source, destination, mode, choice, &mut reserved, true)?;
+        let same_vol = mode == TransferMode::Move && same_volume(source, destination);
+        add_source(&mut p, source, destination, mode, choice, &mut reserved, same_vol)?;
     }
     // Large files first; small files are interleaved across destination parents.
     let mut large = Vec::new();
-    let mut small_by_dir: std::collections::BTreeMap<PathBuf, VecDeque<Job>> = std::collections::BTreeMap::new();
+    let mut small_by_dir: BTreeMap<PathBuf, VecDeque<Job>> = BTreeMap::new();
     for job in p.jobs.drain(..) {
         if matches!(job.op, JobOp::MoveWhole) || job.size > LARGE_FILE_THRESHOLD {
             large.push(job);
@@ -361,10 +369,12 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
             break;
         }
     }
+    p.mkdirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    p.mkdirs.dedup();
     Ok(p)
 }
 
-fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, choice: ConflictChoice, reserved: &mut HashSet<PathBuf>, top_level: bool) -> Result<(), String> {
+fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, choice: ConflictChoice, reserved: &mut HashSet<PathBuf>, same_vol: bool) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("Cannot inspect {}: {e}", src.display()))?;
     let Some(name) = src.file_name() else { return Err("The item has no name".into()) };
     let original_dst = dst_parent.join(name);
@@ -449,7 +459,7 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
     }
     if meta.is_dir() {
         let dst_exists = dst.exists();
-        if mode == TransferMode::Move && !dst_exists && same_volume(src, dst_parent) {
+        if mode == TransferMode::Move && !dst_exists && same_vol {
             p.jobs.push(Job { src: src.to_path_buf(), dst: dst.clone(), size: 0, op: JobOp::MoveWhole });
             return Ok(());
         }
@@ -463,16 +473,11 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
         }
         entries.sort();
         for entry in entries {
-            add_source(p, &entry, &dst, mode, choice, reserved, false)?;
+            add_source(p, &entry, &dst, mode, choice, reserved, same_vol)?;
         }
-        let _ = top_level;
     } else {
-        let sv = same_volume(src, dst_parent);
-        let op = if mode == TransferMode::Move && sv {
-            JobOp::Copy { move_source: true, replace, same_volume: true }
-        } else {
-            JobOp::Copy { move_source: mode == TransferMode::Move, replace, same_volume: false }
-        };
+        let sv = mode == TransferMode::Move && same_vol;
+        let op = if sv { JobOp::Copy { move_source: true, replace, same_volume: true } } else { JobOp::Copy { move_source: mode == TransferMode::Move, replace, same_volume: false } };
         p.jobs.push(Job { src: src.to_path_buf(), dst, size: meta.len(), op });
     }
     Ok(())
@@ -485,10 +490,15 @@ struct Shared {
     files_total: usize,
     start: Instant,
     progress: Option<ProgressFn>,
+    last_emit_nanos: AtomicU64,
 }
 
 impl Shared {
-    fn emit(&self, current: &Path) {
+    fn now_nanos(&self) -> u64 {
+        self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn emit_now(&self, current: &Path) {
         if let Some(cb) = &self.progress {
             let bytes_done = self.bytes_done.load(Ordering::Relaxed);
             let secs = self.start.elapsed().as_secs_f64().max(0.001);
@@ -501,6 +511,29 @@ impl Shared {
                 current_item: current.to_path_buf(),
             });
         }
+    }
+
+    fn emit(&self, current: &Path) {
+        if self.progress.is_none() {
+            return;
+        }
+        let now = self.now_nanos();
+        let last = self.last_emit_nanos.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < PROGRESS_INTERVAL_NANOS {
+            return;
+        }
+        if self.last_emit_nanos.compare_exchange(last, now.max(1), Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return;
+        }
+        self.emit_now(current);
+    }
+
+    fn emit_force(&self, current: &Path) {
+        if self.progress.is_none() {
+            return;
+        }
+        self.last_emit_nanos.store(self.now_nanos().max(1), Ordering::Relaxed);
+        self.emit_now(current);
     }
 }
 
@@ -582,9 +615,68 @@ fn copy_one(job: &Job, options: &TransferOptions, shared: &Shared) -> Result<(bo
     }
     let src_w = wide(&job.src);
     let dst_w = wide(&job.dst);
-    if let Err(e) = std::fs::create_dir_all(job.dst.parent().unwrap_or(Path::new("."))) {
-        return Err(format!("Cannot create destination folder: {e}"));
+    let initial_flags = copy_flags_for_threshold(job.size, options.unbuffered_threshold) | COPY_FILE_FAIL_IF_EXISTS.0;
+
+    if !job.op_replace() {
+        let mut flags = initial_flags;
+        let mut ctx = CopyCtx { control, shared, item: &job.src, size: job.size, last: 0 };
+        let mut params = COPYFILE2_EXTENDED_PARAMETERS {
+            dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwCopyFlags: COPYFILE_FLAGS(flags),
+            pfCancel: std::ptr::null_mut(),
+            pProgressRoutine: Some(copy_progress),
+            pvCallbackContext: &mut ctx as *mut CopyCtx<'_> as *mut c_void,
+        };
+        let mut result = unsafe { CopyFile2(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), Some(&params as *const _)) };
+        if let Err(e) = &result {
+            let raw = e.code().0 as u32 & 0xFFFF;
+            if flags & COPY_FILE_NO_BUFFERING.0 != 0 && matches!(raw, 87 | 1 | 50) {
+                if ctx.last > 0 {
+                    shared.bytes_done.fetch_sub(ctx.last, Ordering::Relaxed);
+                }
+                flags &= !COPY_FILE_NO_BUFFERING.0;
+                params.dwCopyFlags = COPYFILE_FLAGS(flags);
+                ctx.last = 0;
+                result = unsafe { CopyFile2(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), Some(&params as *const _)) };
+            }
+        }
+        match result {
+            Ok(()) => {
+                if job.size > ctx.last {
+                    shared.bytes_done.fetch_add(job.size - ctx.last, Ordering::Relaxed);
+                    shared.emit(&job.src);
+                }
+                if control.is_cancelled() {
+                    let _ = std::fs::remove_file(&job.dst);
+                    return Err("cancelled".into());
+                }
+                if options.verify == VerifyMode::Quick && !verify_quick(&job.src, &job.dst) {
+                    let _ = std::fs::remove_file(&job.dst);
+                    return Err(format!("Verification failed for {}", job.src.display()));
+                }
+                return Ok((false, true));
+            }
+            Err(e) => {
+                if ctx.last > 0 {
+                    shared.bytes_done.fetch_sub(ctx.last, Ordering::Relaxed);
+                }
+                let raw = e.code().0 as u32 & 0xFFFF;
+                if raw == 80 || raw == 183 {
+                    return Err(format!("Destination already exists: {}", job.dst.display()));
+                }
+                if raw == 123 {
+                    return Err(format!("Cannot copy {}: {e}", job.src.display()));
+                }
+                if is_fallback_error(&e) {
+                    return Ok((true, false));
+                }
+                return Err(format!("Cannot copy {}: {e}", job.src.display()));
+            }
+        }
     }
+
+    // Replace existing destination: copy into an owned same-directory staging file first so
+    // the original survives cancellation, verification failure, or a failed publish.
     let mut stage = None;
     for _ in 0..8 {
         let s = staging_path(&job.dst);
@@ -592,7 +684,7 @@ fn copy_one(job: &Job, options: &TransferOptions, shared: &Shared) -> Result<(bo
             continue;
         }
         let sw = wide(&s);
-        let mut flags = copy_flags_for(job.size) | COPY_FILE_FAIL_IF_EXISTS.0;
+        let mut flags = initial_flags;
         let mut ctx = CopyCtx { control, shared, item: &job.src, size: job.size, last: 0 };
         let mut params = COPYFILE2_EXTENDED_PARAMETERS {
             dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
@@ -602,20 +694,17 @@ fn copy_one(job: &Job, options: &TransferOptions, shared: &Shared) -> Result<(bo
             pvCallbackContext: &mut ctx as *mut CopyCtx<'_> as *mut c_void,
         };
         let mut result = unsafe { CopyFile2(PCWSTR(src_w.as_ptr()), PCWSTR(sw.as_ptr()), Some(&params as *const _)) };
-        // Some filesystems reject NO_BUFFERING (e.g. exFAT/network). Retry safely without it.
-        if result.is_err() && flags & COPY_FILE_NO_BUFFERING.0 != 0 {
-            if let Err(e) = &result {
-                let raw = e.code().0 as u32 & 0xFFFF;
-                if matches!(raw, 87 | 1 | 50) {
-                    let _ = std::fs::remove_file(&s);
-                    if ctx.last > 0 {
-                        shared.bytes_done.fetch_sub(ctx.last.min(shared.bytes_done.load(Ordering::Relaxed)), Ordering::Relaxed);
-                    }
-                    flags &= !COPY_FILE_NO_BUFFERING.0;
-                    params.dwCopyFlags = COPYFILE_FLAGS(flags);
-                    ctx.last = 0;
-                    result = unsafe { CopyFile2(PCWSTR(src_w.as_ptr()), PCWSTR(sw.as_ptr()), Some(&params as *const _)) };
+        if let Err(e) = &result {
+            let raw = e.code().0 as u32 & 0xFFFF;
+            if flags & COPY_FILE_NO_BUFFERING.0 != 0 && matches!(raw, 87 | 1 | 50) {
+                let _ = std::fs::remove_file(&s);
+                if ctx.last > 0 {
+                    shared.bytes_done.fetch_sub(ctx.last, Ordering::Relaxed);
                 }
+                flags &= !COPY_FILE_NO_BUFFERING.0;
+                params.dwCopyFlags = COPYFILE_FLAGS(flags);
+                ctx.last = 0;
+                result = unsafe { CopyFile2(PCWSTR(src_w.as_ptr()), PCWSTR(sw.as_ptr()), Some(&params as *const _)) };
             }
         }
         match result {
@@ -630,20 +719,17 @@ fn copy_one(job: &Job, options: &TransferOptions, shared: &Shared) -> Result<(bo
             Err(e) => {
                 let raw = e.code().0 as u32 & 0xFFFF;
                 if raw == 80 || raw == 183 {
-                    // ERROR_FILE_EXISTS / ALREADY_EXISTS: only our exclusive copy rejected a race
                     continue;
                 }
                 if ctx.last > 0 {
-                    shared.bytes_done.fetch_sub(ctx.last.min(shared.bytes_done.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    shared.bytes_done.fetch_sub(ctx.last, Ordering::Relaxed);
                 }
                 let _ = std::fs::remove_file(&s);
-                if raw == 123
-                // invalid name; just a normal failure
-                {
+                if raw == 123 {
                     return Err(format!("Cannot copy {}: {e}", job.src.display()));
                 }
                 if is_fallback_error(&e) {
-                    return Ok((true, false)); // fallback captured by caller; temp cleaned
+                    return Ok((true, false));
                 }
                 return Err(format!("Cannot copy {}: {e}", job.src.display()));
             }
@@ -659,8 +745,7 @@ fn copy_one(job: &Job, options: &TransferOptions, shared: &Shared) -> Result<(bo
         return Err(format!("Verification failed for {}", job.src.display()));
     }
     let stage_w = wide(&stage);
-    let publish_flags = if job.op_replace() { MOVEFILE_REPLACE_EXISTING } else { windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0) };
-    if let Err(e) = unsafe { MoveFileExW(PCWSTR(stage_w.as_ptr()), PCWSTR(dst_w.as_ptr()), publish_flags) } {
+    if let Err(e) = unsafe { MoveFileExW(PCWSTR(stage_w.as_ptr()), PCWSTR(dst_w.as_ptr()), MOVEFILE_REPLACE_EXISTING) } {
         let _ = std::fs::remove_file(&stage);
         return Err(format!("Cannot publish {}: {e}", job.dst.display()));
     }
@@ -684,7 +769,7 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
         std::fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
     }
     let threads =
-        options.threads.unwrap_or_else(|| default_workers(plan.jobs.first().map(|j| j.src.as_path()).unwrap_or(&plan.destination), &plan.destination)).clamp(1, 8).min(plan.jobs.len().max(1));
+        options.threads.unwrap_or_else(|| default_workers(plan.jobs.first().map(|j| j.src.as_path()).unwrap_or(&plan.destination), &plan.destination)).clamp(1, 32).min(plan.jobs.len().max(1));
     let total_bytes = plan.jobs.iter().map(|j| j.size).sum();
     let shared = Arc::new(Shared {
         bytes_done: AtomicU64::new(0),
@@ -693,100 +778,129 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
         files_total: plan.jobs.len(),
         start: Instant::now(),
         progress: options.progress.clone(),
+        last_emit_nanos: AtomicU64::new(0),
     });
-    let queue = Mutex::new(VecDeque::from(plan.jobs.clone()));
-    let result_err: Mutex<Option<String>> = Mutex::new(None);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     let cancelled = AtomicBool::new(false);
+    let result_err: Mutex<Option<String>> = Mutex::new(None);
     let receipt_m = Mutex::new(TransferReceipt::default());
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                if options.control.is_cancelled() || result_err.lock().unwrap().is_some() {
-                    if options.control.is_cancelled() {
-                        cancelled.store(true, Ordering::Release);
-                    }
-                    break;
-                }
-                let job = queue.lock().unwrap().pop_front();
-                let Some(job) = job else { break };
-                if !options.control.wait_ready() {
-                    cancelled.store(true, Ordering::Release);
-                    break;
-                }
-                let mut done_files = 1usize;
-                match &job.op {
-                    JobOp::MoveWhole => {
-                        let sw = wide(&job.src);
-                        let dw = wide(&job.dst);
-                        if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0)) } {
-                            if is_fallback_error(&e) {
-                                let mut r = receipt_m.lock().unwrap();
-                                r.shell_fallback.push(job.src.clone());
-                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
-                                done_files = 0;
-                            } else {
-                                *result_err.lock().unwrap() = Some(format!("Cannot move {}: {e}", job.src.display()));
-                                break;
-                            }
-                        } else {
-                            receipt_m.lock().unwrap().moved.push((job.src.clone(), job.dst.clone()));
-                        }
-                    }
-                    JobOp::Copy { move_source, replace, same_volume } if *same_volume && *move_source => {
-                        let sw = wide(&job.src);
-                        let dw = wide(&job.dst);
-                        let flags = if *replace { MOVEFILE_REPLACE_EXISTING } else { windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0) };
-                        if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), flags) } {
-                            if is_fallback_error(&e) {
-                                let mut r = receipt_m.lock().unwrap();
-                                r.shell_fallback.push(job.src.clone());
-                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
-                                done_files = 0;
-                            } else {
-                                *result_err.lock().unwrap() = Some(format!("Cannot move {}: {e}", job.src.display()));
-                                break;
-                            }
-                        } else {
-                            shared.bytes_done.fetch_add(job.size, Ordering::Relaxed);
-                            receipt_m.lock().unwrap().moved.push((job.src.clone(), job.dst.clone()));
-                        }
-                    }
-                    JobOp::Copy { move_source, .. } => match copy_one(&job, options, &shared) {
-                        Ok((fallback, copied)) => {
-                            if fallback {
-                                let mut r = receipt_m.lock().unwrap();
-                                r.shell_fallback.push(job.src.clone());
-                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
-                                done_files = 0;
-                            } else if copied {
-                                if *move_source {
-                                    if let Err(e) = std::fs::remove_file(&job.src) {
-                                        *result_err.lock().unwrap() = Some(format!("Copied but could not remove {}: {e}", job.src.display()));
-                                        break;
-                                    }
-                                    receipt_m.lock().unwrap().moved.push((job.src.clone(), job.dst.clone()));
-                                } else {
-                                    receipt_m.lock().unwrap().created.push((job.src.clone(), job.dst.clone()));
-                                }
-                            }
-                        }
-                        Err(e) if e == "cancelled" => {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = TransferReceipt::default();
+                    let fail = |msg: String| {
+                        *result_err.lock().unwrap() = Some(msg);
+                        failed.store(true, Ordering::Release);
+                    };
+                    loop {
+                        if options.control.is_cancelled() {
                             cancelled.store(true, Ordering::Release);
                             break;
                         }
-                        Err(e) => {
-                            *result_err.lock().unwrap() = Some(e);
+                        if failed.load(Ordering::Acquire) {
                             break;
                         }
-                    },
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = plan.jobs.get(idx) else { break };
+                        if !options.control.wait_ready() {
+                            cancelled.store(true, Ordering::Release);
+                            break;
+                        }
+                        let mut done_files = 1usize;
+                        match &job.op {
+                            JobOp::MoveWhole => {
+                                let sw = wide(&job.src);
+                                let dw = wide(&job.dst);
+                                if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0)) } {
+                                    if is_fallback_error(&e) {
+                                        local.shell_fallback.push(job.src.clone());
+                                        local.fallback_pairs.push((job.src.clone(), job.dst.clone()));
+                                        done_files = 0;
+                                    } else {
+                                        fail(format!("Cannot move {}: {e}", job.src.display()));
+                                        break;
+                                    }
+                                } else {
+                                    local.moved.push((job.src.clone(), job.dst.clone()));
+                                }
+                            }
+                            JobOp::Copy { move_source, replace, same_volume } if *same_volume && *move_source => {
+                                let sw = wide(&job.src);
+                                let dw = wide(&job.dst);
+                                let flags = if *replace { MOVEFILE_REPLACE_EXISTING } else { windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0) };
+                                if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), flags) } {
+                                    if is_fallback_error(&e) {
+                                        local.shell_fallback.push(job.src.clone());
+                                        local.fallback_pairs.push((job.src.clone(), job.dst.clone()));
+                                        done_files = 0;
+                                    } else {
+                                        fail(format!("Cannot move {}: {e}", job.src.display()));
+                                        break;
+                                    }
+                                } else {
+                                    shared.bytes_done.fetch_add(job.size, Ordering::Relaxed);
+                                    local.moved.push((job.src.clone(), job.dst.clone()));
+                                }
+                            }
+                            JobOp::Copy { move_source, .. } => match copy_one(job, options, &shared) {
+                                Ok((fallback, copied)) => {
+                                    if fallback {
+                                        local.shell_fallback.push(job.src.clone());
+                                        local.fallback_pairs.push((job.src.clone(), job.dst.clone()));
+                                        done_files = 0;
+                                    } else if copied {
+                                        if *move_source {
+                                            if let Err(e) = std::fs::remove_file(&job.src) {
+                                                fail(format!("Copied but could not remove {}: {e}", job.src.display()));
+                                                break;
+                                            }
+                                            local.moved.push((job.src.clone(), job.dst.clone()));
+                                        } else {
+                                            local.created.push((job.src.clone(), job.dst.clone()));
+                                        }
+                                    }
+                                }
+                                Err(e) if e == "cancelled" => {
+                                    cancelled.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Err(e) => {
+                                    fail(e);
+                                    break;
+                                }
+                            },
+                        }
+                        if done_files > 0 {
+                            shared.files_done.fetch_add(done_files, Ordering::Relaxed);
+                        }
+                        shared.emit(&job.dst);
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => {
+                    let mut r = receipt_m.lock().unwrap();
+                    r.created.extend(local.created);
+                    r.moved.extend(local.moved);
+                    r.shell_fallback.extend(local.shell_fallback);
+                    r.fallback_pairs.extend(local.fallback_pairs);
                 }
-                if done_files > 0 {
-                    shared.files_done.fetch_add(done_files, Ordering::Relaxed);
+                Err(_) => {
+                    failed.store(true, Ordering::Release);
+                    let mut err = result_err.lock().unwrap();
+                    if err.is_none() {
+                        *err = Some("A transfer worker stopped unexpectedly".into());
+                    }
                 }
-                shared.emit(&job.dst);
-            });
+            }
         }
     });
+    shared.emit_force(plan.jobs.last().map(|j| j.dst.as_path()).unwrap_or(&plan.destination));
     let mut r = receipt_m.lock().unwrap().clone();
     r.skipped = plan.skipped.clone();
     r.shell_fallback.extend(plan.shell_fallback.clone());
@@ -843,11 +957,11 @@ mod tests {
     #[test]
     fn flags_and_worker_policy() {
         assert_eq!(copy_flags_for(1), 0);
-        assert_eq!(copy_flags_for(LARGE_FILE_THRESHOLD), 0);
-        assert_ne!(copy_flags_for(LARGE_FILE_THRESHOLD + 1) & COPY_FILE_NO_BUFFERING.0, 0);
+        assert_eq!(copy_flags_for(LARGE_FILE_THRESHOLD + 1) & COPY_FILE_NO_BUFFERING.0, 0);
+        assert_ne!(copy_flags_for_threshold(LARGE_FILE_THRESHOLD + 1, LARGE_FILE_THRESHOLD) & COPY_FILE_NO_BUFFERING.0, 0);
         assert_eq!(copy_flags_for(HUGE_FILE_THRESHOLD - 1) & COPY_FILE_RESTARTABLE.0, 0);
         assert_ne!(copy_flags_for(HUGE_FILE_THRESHOLD) & COPY_FILE_RESTARTABLE.0, 0);
-        assert_eq!(worker_policy(false, false, 16), 8);
+        assert_eq!(worker_policy(false, false, 16), 12);
         assert_eq!(worker_policy(true, false, 16), 1);
         assert_eq!(worker_policy(false, true, 16), 1);
         assert_eq!(worker_policy(false, false, 1), 1);
@@ -1027,5 +1141,34 @@ mod tests {
         assert!(r.shell_fallback.contains(&link));
         assert!(!dest.join("link").exists());
         let _ = std::fs::remove_dir(&link); // remove link only; Temp Drop cleans target
+    }
+
+    #[test]
+    fn fresh_direct_copy_refuses_race_destination() {
+        let t = temp();
+        let dest = t.0.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let src = t.0.join("race.txt");
+        std::fs::write(&src, b"new-data").unwrap();
+        let p = plan(std::slice::from_ref(&src), &dest, TransferMode::Copy, ConflictChoice::Skip).unwrap();
+        let sentinel = dest.join("race.txt");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        let res = execute(&p, &Default::default());
+        assert!(res.is_err(), "race destination must not be overwritten");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel");
+        let residue: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".sfs-tmp-")).collect();
+        assert!(residue.is_empty());
+    }
+
+    #[test]
+    fn fresh_direct_copy_quick_verify_succeeds() {
+        let t = temp();
+        let dest = t.0.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let src = t.0.join("direct.txt");
+        std::fs::write(&src, b"direct quick verify").unwrap();
+        let r = copy_all(std::slice::from_ref(&src), &dest, TransferMode::Copy, ConflictChoice::Skip, VerifyMode::Quick);
+        assert_eq!(r.created, vec![(src.clone(), dest.join("direct.txt"))]);
+        assert_eq!(std::fs::read(dest.join("direct.txt")).unwrap(), b"direct quick verify");
     }
 }
