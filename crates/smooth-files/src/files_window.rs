@@ -97,21 +97,22 @@ pub fn next_event() -> Option<(isize, FilesEvent)> {
     QUEUE.with_borrow_mut(|q| q.pop_front())
 }
 
-pub fn register() -> Result<()> {
+pub fn app_icon(hi: windows::Win32::Foundation::HMODULE) -> HICON {
+    unsafe {
+        // The resource compiler's default icon id is 1. Fall back to the system icon if the resource
+        // is absent (for example a `--render`-only debug build); never load upstream icons.
+        LoadIconW(Some(hi.into()), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default()
+    }
+}
+
+fn register() -> Result<()> {
     if REGISTERED.get() {
         return Ok(());
     }
     unsafe {
         let hi = GetModuleHandleW(None)?;
-        let wc = WNDCLASSW {
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(proc),
-            hInstance: hi.into(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
+        let wc =
+            WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), hIcon: app_icon(hi), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: CLASS, ..Default::default() };
         if RegisterClassW(&wc) == 0 {
             return Err(Error::from_thread());
         }
@@ -726,6 +727,9 @@ pub fn open(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State, 
         // Win11 windows keep a capable (hidden) backdrop so opaque -> live and HC off need no recreate.
         let ex = if can_glass { WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP } else { WS_EX_APPWINDOW };
         let hwnd = CreateWindowExW(ex, CLASS, &title, WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU, x, y, w, h, None, None, Some(hi.into()), None)?;
+        let icon = app_icon(hi);
+        let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+        let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize)));
         let hwnd_isize = hwnd.0 as isize;
         let build = (|| -> Result<(DesktopWindowTarget, ContainerVisual, Layer, Option<SpriteVisual>)> {
             let target = gfx.compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
