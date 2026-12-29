@@ -9,4 +9,5 @@ pub mod g {
     pub const DISK: char = '\u{EDA2}';
     pub const PICTURE: char = '\u{E8B9}';
     pub const HOME: char = '\u{E80F}';
+    pub const PIN: char = '\u{E718}';
 }

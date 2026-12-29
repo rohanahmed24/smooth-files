@@ -26,6 +26,9 @@ pub fn run(args: &RenderArgs) -> Result<()> {
     if let Some(kind) = args.menu {
         view.preview_menu(kind, w as f32, h as f32);
     }
+    if let Some(kind) = args.preview {
+        view.preview_workspace(kind, w as f32, h as f32);
+    }
     let base = crate::files_view::glass_surface(&pal, args.glass);
     let mut last = Vec::new();
     for _ in 0..2 {

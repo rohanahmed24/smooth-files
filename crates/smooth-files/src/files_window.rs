@@ -220,7 +220,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let mut rc = RECT::default();
                     let _ = GetClientRect(h, &mut rc);
                     let s = SCALE.get();
-                    if let Some(hit) = caption_hit(rc.right as f32 / s, rc.bottom as f32 / s, pt.x as f32 / s, pt.y as f32 / s) {
+                    let lw = rc.right as f32 / s;
+                    let lh = rc.bottom as f32 / s;
+                    let lx = pt.x as f32 / s;
+                    let ly = pt.y as f32 / s;
+                    if crate::files_view::tab_zone_hit(lw, lx, ly) {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    if let Some(hit) = caption_hit(lw, lh, lx, ly) {
                         return LRESULT(match hit {
                             CaptionHit::Close => HTCLOSE,
                             CaptionHit::Maximize => HTMAXBUTTON,

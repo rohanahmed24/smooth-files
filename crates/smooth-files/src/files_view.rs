@@ -5,10 +5,11 @@ use smooth_compose::painter::Shared;
 use smooth_compose::{Align, Painter, TextStyle};
 use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::date::Date;
-use smooth_core::files::browse::{Activation, Browser, Entry, SortKey, Tracker};
+use smooth_core::files::browse::{Activation, Browser, Entry, Sort, SortKey, Tracker};
 use smooth_core::files::{rename_selection, validate_name, FileCommand};
-use smooth_core::i18n::{plural, tr};
+use smooth_core::i18n::{language_code, plural, tr};
 use smooth_core::rect;
+use smooth_core::workspace::{CommandMatch, CommandRef, CommandRegistry, Workspace, WorkspaceCommand};
 use smooth_core::Rect;
 use smooth_platform::folder::{Known, ListError, Place, PlaceKind, Row};
 use smooth_platform::util::to_local;
@@ -66,6 +67,41 @@ const CRUMB_PILL_X: f32 = 122.0;
 const CRUMB_TEXT_X: f32 = CRUMB_PILL_X + 11.0;
 const SIZE_RIGHT_PAD: f32 = 18.0;
 const CRUMB_ELLIPSIS: &str = "…";
+const TAB_START: f32 = 88.0;
+const TAB_H: f32 = 32.0;
+const TAB_GAP: f32 = 4.0;
+const TAB_MIN_W: f32 = 84.0;
+const TAB_MAX_W: f32 = 140.0;
+const TAB_PLUS_W: f32 = 30.0;
+const CAPTION_W: f32 = 138.0;
+/// Pointer space reserved as a client tab strip before the caption buttons.
+const TAB_ZONE_CAPTION_GAP: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePreview {
+    Tabs,
+    Split,
+    Palette,
+}
+
+#[derive(Clone, Debug)]
+struct PaletteState {
+    query: String,
+    focus: usize,
+    matches: Vec<CommandMatch>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TabBox {
+    index: usize,
+    rect: Rect,
+    close: Rect,
+}
+
+/// True when a pointer is in the interactive tab strip (client area, not caption drag).
+pub(crate) fn tab_zone_hit(w: f32, x: f32, y: f32) -> bool {
+    (0.0..HEADER).contains(&y) && x >= TAB_START && x < (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pointer {
@@ -261,6 +297,11 @@ pub struct FilesView {
     clipboard_owner: isize,
     viewport: std::cell::Cell<(f32, f32)>,
     clipboard_has_files: bool,
+    workspace: Workspace,
+    registry: CommandRegistry,
+    palette: Option<PaletteState>,
+    split_entries: Vec<Entry>,
+    split_path: PathBuf,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -287,8 +328,14 @@ impl FilesView {
     }
 
     fn with_places(folder: PathBuf, places: Vec<Place>) -> Self {
+        let split_path = folder.clone();
         Self {
-            browser: Browser::new(folder),
+            browser: Browser::new(folder.clone()),
+            workspace: Workspace::new(folder),
+            registry: CommandRegistry::new(),
+            palette: None,
+            split_entries: Vec::new(),
+            split_path,
             tracker: Tracker::default(),
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             requested: None,
@@ -449,6 +496,53 @@ impl FilesView {
         view
     }
 
+    /// Deterministic Phase-1 workspace scenes for the render harness and visual review.
+    pub fn preview_workspace(&mut self, kind: WorkspacePreview, w: f32, h: f32) {
+        self.viewport.set((w, h));
+        match kind {
+            WorkspacePreview::Tabs => {
+                self.workspace.rename_tab(0, "smooth");
+                self.workspace.pin_tab(0, true);
+                self.workspace.open_tab(PathBuf::from(r"C:\Projects\design"));
+                self.workspace.open_tab(PathBuf::from(r"C:\Projects\research"));
+                self.workspace.open_tab(PathBuf::from(r"C:\Projects\screenshots"));
+                self.workspace.activate_tab(0);
+            }
+            WorkspacePreview::Split => {
+                let right = PathBuf::from(r"C:\Projects\design");
+                if !self.workspace.is_split() {
+                    self.workspace.toggle_split();
+                }
+                if let Some(pane) = self.workspace.pane_mut(1) {
+                    pane.set_active_path(&right);
+                    pane.set_sort(Sort { key: SortKey::Name, ascending: true });
+                    pane.set_selection(vec![right.join("brand-guidelines.pdf")]);
+                }
+                self.workspace.set_active_pane(0);
+                self.split_path = right.clone();
+                let row = |name: &str, folder: bool, size: Option<u64>, modified: i64| Entry { name: name.into(), path: right.join(name), folder, size, modified: Some(modified) };
+                self.split_entries = vec![
+                    row("brand", true, None, 1_767_398_400),
+                    row("motion", true, None, 1_767_225_600),
+                    row("exports", true, None, 1_767_139_200),
+                    row("brand-guidelines.pdf", false, Some(4_812_800), 1_767_398_400),
+                    row("launch-cover.fig", false, Some(1_248_512), 1_767_398_400),
+                    row("palette-tokens.json", false, Some(18_432), 1_767_225_600),
+                    row("প্রকল্প-নোট.md", false, Some(2_048), 1_767_139_200),
+                ];
+            }
+            WorkspacePreview::Palette => {
+                self.open_palette();
+                let query = if language_code() == "bn" { "ট্যাব" } else { "tab" };
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.query = query.into();
+                    palette.focus = 0;
+                }
+                self.refresh_palette();
+            }
+        }
+    }
+
     pub fn session(&self) -> u64 {
         self.session
     }
@@ -549,8 +643,10 @@ impl FilesView {
     pub fn show(&mut self, folder: PathBuf, select: Option<PathBuf>) -> u64 {
         self.menu = None;
         self.properties = None;
+        self.palette = None;
         self.location_focus = false;
         self.location_text.clear();
+        self.workspace.set_active_path(&folder);
         let changed = self.browser.folder() != folder;
         self.browser.navigate(folder.clone());
         if changed {
@@ -578,7 +674,8 @@ impl FilesView {
         self.loading = false;
         match result {
             Ok(rows) => {
-                self.browser.navigate(folder);
+                self.browser.navigate(folder.clone());
+                self.workspace.set_active_path(&folder);
                 self.snap_cursor = reveal.is_some();
                 if let Some(reveal) = reveal {
                     self.browser.reveal(reveal);
@@ -866,6 +963,13 @@ impl FilesView {
     /// Pointer press. `right` is the secondary button; `ctrl`/`shift` are keyboard modifiers.
     pub fn press(&mut self, pointer: Pointer, shared: &Shared) -> Outcome {
         let Pointer { x, y, w, h, right, ctrl, shift } = pointer;
+        if self.palette.is_some() {
+            let card = Self::palette_card_rect(w, h, self.palette.as_ref().map(|p| p.matches.len()).unwrap_or(1));
+            if !card.contains(x, y) {
+                self.palette = None;
+            }
+            return Outcome::Changed;
+        }
         if self.properties.is_some() {
             let modal = properties_modal_rect(w, h);
             if properties_close_rect(w, h).contains(x, y) || !modal.contains(x, y) {
@@ -892,6 +996,13 @@ impl FilesView {
             }
             self.location_focus = false;
             self.location_text.clear();
+        }
+        if y < HEADER && x >= TAB_START && x < (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START) {
+            let outcome = self.press_tab_strip(x, y, w);
+            if outcome != Outcome::None {
+                return outcome;
+            }
+            return Outcome::Changed;
         }
         let sidebar = Self::sidebar_width(w);
         let rows_y = HEADER + TOOLBAR + COLUMN;
@@ -1052,6 +1163,237 @@ impl FilesView {
         }
         self.open_menu_at(MenuKind::Canvas, vw * 0.5, vh * 0.5, vw, vh);
         Outcome::Changed
+    }
+
+    fn open_palette(&mut self) {
+        if self.palette.is_some() {
+            return;
+        }
+        self.palette = Some(PaletteState { query: String::new(), focus: 0, matches: Vec::new() });
+        self.menu = None;
+        self.location_focus = false;
+        self.location_text.clear();
+        self.filter_focus = false;
+        self.refresh_palette();
+    }
+
+    fn refresh_palette(&mut self) {
+        let query = self.palette.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+        let matches = self.registry.search(&query, |key| tr(key).into());
+        if let Some(palette) = self.palette.as_mut() {
+            palette.matches = matches;
+            if palette.matches.is_empty() {
+                palette.focus = 0;
+            } else if palette.focus >= palette.matches.len() {
+                palette.focus = palette.matches.len() - 1;
+            }
+        }
+    }
+
+    fn key_palette(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Outcome {
+        if alt {
+            return Outcome::None;
+        }
+        if vk == 0x1B {
+            self.palette = None;
+            return Outcome::Changed;
+        }
+        if vk == 0x26 || vk == 0x28 {
+            let Some(palette) = self.palette.as_mut() else {
+                return Outcome::None;
+            };
+            if palette.matches.is_empty() {
+                return Outcome::None;
+            }
+            let next = if vk == 0x26 { palette.focus.saturating_sub(1) } else { (palette.focus + 1).min(palette.matches.len() - 1) };
+            if next == palette.focus {
+                return Outcome::None;
+            }
+            palette.focus = next;
+            return Outcome::Changed;
+        }
+        if vk == 0x0D {
+            let command = self.palette.as_ref().and_then(|p| p.matches.get(p.focus)).map(|m| m.command);
+            return match command {
+                Some(command) => self.execute_command(command),
+                None => Outcome::None,
+            };
+        }
+        if vk == 0x08 && !ctrl && !shift {
+            let popped = self.palette.as_mut().and_then(|p| p.query.pop());
+            if popped.is_some() {
+                self.refresh_palette();
+                return Outcome::Changed;
+            }
+        }
+        Outcome::None
+    }
+
+    fn execute_command(&mut self, command: CommandRef) -> Outcome {
+        self.palette = None;
+        if matches!(command, CommandRef::Workspace(WorkspaceCommand::TogglePalette)) {
+            return Outcome::Changed;
+        }
+        match command {
+            CommandRef::File(command) => self.dispatch_command(command),
+            CommandRef::Workspace(command) => self.dispatch_workspace_command(command),
+        }
+    }
+
+    fn activate_workspace_tab(&mut self, index: usize) -> Outcome {
+        let changed = self.workspace.activate_tab(index);
+        let path = self.workspace.active_path().to_path_buf();
+        if path != self.browser.folder() {
+            self.browser.navigate(path.clone());
+            self.scroll_top = 0;
+            self.filter_focus = false;
+            return Outcome::Navigate(path);
+        }
+        if changed {
+            Outcome::Changed
+        } else {
+            Outcome::None
+        }
+    }
+
+    fn close_workspace_tab(&mut self, index: usize) -> Outcome {
+        if self.workspace.close_tab(index).is_none() {
+            return Outcome::None;
+        }
+        let path = self.workspace.active_path().to_path_buf();
+        if path != self.browser.folder() {
+            self.browser.navigate(path.clone());
+            self.scroll_top = 0;
+            self.filter_focus = false;
+            Outcome::Navigate(path)
+        } else {
+            Outcome::Changed
+        }
+    }
+
+    fn dispatch_workspace_command(&mut self, command: WorkspaceCommand) -> Outcome {
+        match command {
+            WorkspaceCommand::NewTab => {
+                let path = self.browser.folder().to_path_buf();
+                self.workspace.open_tab(path);
+                Outcome::Changed
+            }
+            WorkspaceCommand::CloseTab => {
+                let index = self.workspace.active_pane().active;
+                self.close_workspace_tab(index)
+            }
+            WorkspaceCommand::NextTab | WorkspaceCommand::PrevTab => {
+                let forward = matches!(command, WorkspaceCommand::NextTab);
+                if self.workspace.cycle_tab(forward).is_none() {
+                    return Outcome::None;
+                }
+                let path = self.workspace.active_path().to_path_buf();
+                if path != self.browser.folder() {
+                    self.browser.navigate(path.clone());
+                    self.scroll_top = 0;
+                    self.filter_focus = false;
+                    Outcome::Navigate(path)
+                } else {
+                    Outcome::Changed
+                }
+            }
+            WorkspaceCommand::ActivateTab(number) => {
+                let index = number.saturating_sub(1);
+                if index >= self.workspace.active_pane().tabs.len() {
+                    Outcome::None
+                } else {
+                    self.activate_workspace_tab(index)
+                }
+            }
+            WorkspaceCommand::ToggleSplit => {
+                let was_split = self.workspace.is_split();
+                let mode = self.workspace.toggle_split();
+                if !was_split && mode.is_split() {
+                    let path = self.browser.folder().to_path_buf();
+                    self.split_path = path.clone();
+                    self.split_entries = self.browser.entries().to_vec();
+                    if let Some(pane) = self.workspace.pane_mut(1) {
+                        pane.set_active_path(&path);
+                    }
+                    self.workspace.set_active_pane(0);
+                }
+                Outcome::Changed
+            }
+            WorkspaceCommand::TogglePalette => {
+                if self.palette.is_some() {
+                    self.palette = None;
+                } else {
+                    self.open_palette();
+                }
+                Outcome::Changed
+            }
+            WorkspaceCommand::Undo | WorkspaceCommand::Redo => Outcome::None,
+            WorkspaceCommand::PinTab => {
+                let index = self.workspace.active_pane().active;
+                if self.workspace.toggle_pin(index) {
+                    Outcome::Changed
+                } else {
+                    Outcome::None
+                }
+            }
+            WorkspaceCommand::RenameTab => Outcome::None,
+        }
+    }
+
+    fn tab_width(&self, w: f32) -> f32 {
+        let count = self.workspace.active_pane().tabs.len();
+        if count == 0 {
+            return TAB_MIN_W;
+        }
+        let available = (w - TAB_START - CAPTION_W - TAB_ZONE_CAPTION_GAP - TAB_PLUS_W - 6.0).max(0.0);
+        (available / count as f32).clamp(TAB_MIN_W, TAB_MAX_W)
+    }
+
+    fn tab_boxes(&self, w: f32) -> Vec<TabBox> {
+        let tabs = &self.workspace.active_pane().tabs;
+        let width = self.tab_width(w);
+        let y = (HEADER - TAB_H) / 2.0;
+        tabs.iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let x = TAB_START + index as f32 * (width + TAB_GAP);
+                TabBox { index, rect: rect(x, y, width, TAB_H), close: rect(x + width - 26.0, y + 7.0, 18.0, 18.0) }
+            })
+            .collect()
+    }
+
+    fn tab_plus_rect(&self, w: f32) -> Rect {
+        let count = self.workspace.active_pane().tabs.len();
+        let width = self.tab_width(w);
+        let zone_end = (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START);
+        let x = (TAB_START + count as f32 * (width + TAB_GAP)).min((zone_end - 28.0).max(TAB_START));
+        rect(x, (HEADER - 28.0) / 2.0, 28.0, 28.0)
+    }
+
+    fn press_tab_strip(&mut self, x: f32, y: f32, w: f32) -> Outcome {
+        if self.tab_plus_rect(w).contains(x, y) {
+            let path = self.browser.folder().to_path_buf();
+            self.workspace.open_tab(path);
+            return Outcome::Changed;
+        }
+        for tab in self.tab_boxes(w) {
+            if tab.close.contains(x, y) {
+                return self.close_workspace_tab(tab.index);
+            }
+            if tab.rect.contains(x, y) {
+                return self.activate_workspace_tab(tab.index);
+            }
+        }
+        Outcome::None
+    }
+
+    fn palette_card_rect(w: f32, h: f32, rows: usize) -> Rect {
+        let width = 600.0_f32.min((w - 48.0).max(340.0));
+        let rows = rows.clamp(1, 6) as f32;
+        let height = (104.0 + rows * 46.0 + 8.0).min((h - 72.0).max(240.0));
+        let x = (w - width) / 2.0;
+        let y = ((h - height) / 2.0 - 24.0).max(36.0);
+        rect(x, y, width, height)
     }
 
     /// Deterministic fixture hook for `--render --menu item|canvas`; never probes the real clipboard.
@@ -1276,6 +1618,9 @@ impl FilesView {
     }
 
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, rows: usize) -> Outcome {
+        if self.palette.is_some() {
+            return self.key_palette(vk, ctrl, shift, alt);
+        }
         if self.properties.is_some() {
             if vk == 0x1B {
                 self.properties = None;
@@ -1444,6 +1789,9 @@ impl FilesView {
             self.focus_visible = true;
             return Outcome::Changed;
         }
+        if let Some(command) = WorkspaceCommand::shortcut(vk, ctrl, shift, alt) {
+            return self.dispatch_workspace_command(command);
+        }
         if ctrl && !shift && !alt && vk == 0x4C {
             return self.start_location();
         }
@@ -1547,7 +1895,17 @@ impl FilesView {
     }
 
     pub fn char_input(&mut self, c: char) -> Outcome {
-        if c.is_control() || self.confirm_delete.is_some() || self.properties.is_some() || self.menu.is_some() {
+        if c.is_control() {
+            return Outcome::None;
+        }
+        if self.palette.is_some() {
+            if let Some(palette) = self.palette.as_mut() {
+                palette.query.push(c);
+            }
+            self.refresh_palette();
+            return Outcome::Changed;
+        }
+        if self.confirm_delete.is_some() || self.properties.is_some() || self.menu.is_some() {
             return Outcome::None;
         }
         if let Some(edit) = self.editor.as_mut() {
@@ -1593,7 +1951,8 @@ impl FilesView {
         // Header and custom caption controls.
         p.fill(rect(0.0, 0.0, w, HEADER.min(h)), 0.0, skin.chrome);
         p.fill(rect(0.0, HEADER.min(h) - 1.0, w, 1.0), 0.0, skin.line);
-        text!(tr("Files"), rect(20.0, 0.0, (w - 160.0).max(0.0), HEADER.min(h)), 18.0, 600, pal.text, Align::Left);
+        text!(tr("Files"), rect(16.0, 0.0, 68.0, HEADER.min(h)), 13.5, 600, pal.text, Align::Left);
+        self.paint_tab_strip(p, w, h, pal, &skin);
         let bw = 46.0;
         for (i, glyph) in ["–", "□", "×"].iter().enumerate() {
             let x = (w - bw * (3 - i) as f32).max(0.0);
@@ -1845,6 +2204,10 @@ impl FilesView {
         }
         p.unclip();
 
+        if self.workspace.is_split() {
+            self.paint_split(p, w, h, sidebar, pal, &skin);
+        }
+
         // Full-width unified status surface with a hairline top border.
         let sy = (h - STATUS).max(0.0);
         p.fill(rect(0.0, sy, w, STATUS.min(h)), 0.0, skin.status);
@@ -1954,7 +2317,516 @@ impl FilesView {
             p.stroke(delete, 7.0, if confirm.delete_focus { 1.5 } else { 1.0 }, if confirm.delete_focus { pal.bad } else { pal.line });
             text!("Delete permanently", delete, 12.5, 500, if confirm.delete_focus { pal.on_accent } else { pal.text }, Align::Center);
         }
+        if self.palette.is_some() {
+            self.paint_palette(p, w, h, pal, &skin);
+        }
     }
+
+    fn paint_tab_strip(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette, skin: &Skin) {
+        let clip_rect = rect(0.0, 0.0, (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START), HEADER.min(h));
+        p.clip(clip_rect);
+        let active = self.workspace.active_pane().active;
+        for tab_box in self.tab_boxes(w) {
+            let tab = &self.workspace.active_pane().tabs[tab_box.index];
+            let is_active = tab_box.index == active;
+            let hot = self.hover.is_some_and(|(mx, my)| tab_box.rect.contains(mx, my));
+            let r = tab_box.rect;
+            if is_active {
+                p.fill(rect(r.x, r.y + 1.5, r.w, r.h), 9.0, black_alpha(if pal.dark { 0.16 } else { 0.05 }));
+                let fill = if self.high_contrast {
+                    pal.accent
+                } else if pal.dark {
+                    rgb(0x252932).alpha(0.96)
+                } else {
+                    rgb(0xFFFFFF).alpha(0.96)
+                };
+                p.fill(r, 9.0, fill);
+                p.stroke(
+                    r,
+                    9.0,
+                    1.0,
+                    if self.high_contrast {
+                        pal.on_accent
+                    } else if pal.dark {
+                        rgb(0xFFFFFF).alpha(0.12)
+                    } else {
+                        rgb(0x000000).alpha(0.08)
+                    },
+                );
+            } else if hot {
+                p.fill(r, 9.0, skin.hover);
+            } else {
+                p.fill(
+                    r,
+                    9.0,
+                    if self.high_contrast {
+                        pal.card
+                    } else if pal.dark {
+                        rgb(0xFFFFFF).alpha(0.028)
+                    } else {
+                        rgb(0x000000).alpha(0.022)
+                    },
+                );
+            }
+            let title_color = if is_active {
+                if self.high_contrast {
+                    pal.on_accent
+                } else {
+                    pal.text
+                }
+            } else if hot {
+                pal.text
+            } else if self.high_contrast {
+                pal.dim
+            } else {
+                pal.dim.alpha(0.84)
+            };
+            let mut text_x = r.x + 12.0;
+            if tab.pinned {
+                let badge = rect(r.x + 9.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
+                p.fill(badge, 4.0, if is_active && self.high_contrast { pal.on_accent.alpha(0.24) } else { pal.accent.alpha(if self.high_contrast { 1.0 } else { 0.16 }) });
+                let pin_color = if is_active && self.high_contrast { pal.on_accent } else { pal.accent.alpha(0.92) };
+                p.icon(g::PIN, badge, 9.0, pin_color);
+                text_x = r.x + 27.0;
+            }
+            let max_w = (r.x + r.w - 28.0 - text_x).max(0.0);
+            let label = fit_text(p, &tab.title, 12.5, if is_active { 600 } else { 450 }, max_w);
+            p.text(&label, rect(text_x, r.y, max_w, r.h), TextStyle { size: 12.5, weight: if is_active { 600 } else { 450 }, align: Align::Left, color: title_color, wrap: false });
+            if is_active {
+                let label_w = p.measure(&label, 12.5, 600);
+                let accent_w = label_w.clamp(10.0, 36.0).min(max_w.max(0.0));
+                p.fill(rect(text_x, r.y + r.h - 5.0, accent_w, 2.0), 1.0, if self.high_contrast { pal.on_accent } else { pal.accent.alpha(0.86) });
+            }
+            if is_active || hot {
+                let c = tab_box.close;
+                let close_hot = self.hover.is_some_and(|(mx, my)| c.contains(mx, my));
+                if close_hot {
+                    let hover_fill = if self.high_contrast {
+                        pal.on_accent.alpha(0.22)
+                    } else if pal.dark {
+                        rgb(0xFFFFFF).alpha(0.12)
+                    } else {
+                        rgb(0x000000).alpha(0.08)
+                    };
+                    p.fill(c, 5.0, hover_fill);
+                }
+                let close_color = if close_hot {
+                    if self.high_contrast {
+                        pal.on_accent
+                    } else {
+                        pal.text
+                    }
+                } else if self.high_contrast {
+                    pal.on_accent.alpha(0.82)
+                } else if is_active {
+                    pal.dim
+                } else {
+                    pal.dim.alpha(0.75)
+                };
+                p.text("×", rect(c.x, c.y - 1.0, c.w, c.h), TextStyle { size: 14.0, weight: 500, align: Align::Center, color: close_color, wrap: false });
+            }
+        }
+        let plus = self.tab_plus_rect(w);
+        let plus_hot = self.hover.is_some_and(|(mx, my)| plus.contains(mx, my));
+        if plus_hot {
+            p.fill(plus, 7.0, skin.hover);
+        } else {
+            p.fill(
+                plus,
+                7.0,
+                if self.high_contrast {
+                    pal.card
+                } else if pal.dark {
+                    rgb(0xFFFFFF).alpha(0.035)
+                } else {
+                    rgb(0x000000).alpha(0.028)
+                },
+            );
+            p.stroke(
+                plus,
+                7.0,
+                1.0,
+                if self.high_contrast {
+                    pal.line
+                } else if pal.dark {
+                    rgb(0xFFFFFF).alpha(0.07)
+                } else {
+                    rgb(0x000000).alpha(0.06)
+                },
+            );
+        }
+        p.text("+", plus, TextStyle { size: 17.0, weight: 400, align: Align::Center, color: if plus_hot { pal.text } else { pal.dim }, wrap: false });
+        p.unclip();
+    }
+
+    fn paint_split(&self, p: &mut Painter, w: f32, h: f32, sidebar: f32, pal: &Palette, skin: &Skin) {
+        let top = HEADER + TOOLBAR;
+        let area = rect(sidebar, top, (w - sidebar).max(0.0), (h - STATUS - top).max(0.0));
+        if area.w < 160.0 || area.h < 100.0 {
+            return;
+        }
+        // Opaque split canvas: the detail table painted underneath must never ghost through.
+        let split_bg = if self.high_contrast {
+            pal.card
+        } else if pal.dark {
+            rgb(0x121418)
+        } else {
+            rgb(0xFAFAFB)
+        };
+        p.fill(area, 0.0, split_bg);
+        p.clip(area);
+        let divider_x = area.x + area.w * 0.5;
+        let gap = 6.0;
+        let pane_w = (area.w * 0.5 - gap).max(0.0);
+        let left = rect(area.x, area.y, pane_w, area.h);
+        let right = rect(divider_x + gap, area.y, pane_w, area.h);
+        let active = self.workspace.active_pane_index();
+        let left_selected = self.selected_paths().first().cloned();
+        let right_selected = self.workspace.pane(1).and_then(|pane| pane.selection.first()).cloned();
+        self.paint_split_pane(p, left, 0, active, self.browser.folder(), self.browser.entries(), left_selected.as_deref(), pal, skin);
+        self.paint_split_pane(p, right, 1, active, &self.split_path, &self.split_entries, right_selected.as_deref(), pal, skin);
+
+        p.fill(rect(divider_x - 0.5, area.y + 8.0, 1.0, (area.h - 16.0).max(0.0)), 0.0, if self.high_contrast { pal.line } else { pal.text.alpha(0.14) });
+        if let Some((mx, my)) = self.hover {
+            if (mx - divider_x).abs() <= 4.0 && my >= area.y && my <= area.y + area.h {
+                p.fill(rect(divider_x - 1.5, area.y + 14.0, 3.0, (area.h - 28.0).max(0.0)), 1.5, pal.accent.alpha(0.42));
+                p.fill(rect(divider_x - 1.0, area.y + 14.0, 1.0, (area.h - 28.0).max(0.0)), 0.0, pal.accent.alpha(0.80));
+            }
+        }
+        p.unclip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_split_pane(&self, p: &mut Painter, pane: Rect, index: usize, active_pane: usize, path: &Path, entries: &[Entry], selected: Option<&Path>, pal: &Palette, skin: &Skin) {
+        if pane.w < 80.0 {
+            return;
+        }
+        let active = index == active_pane;
+        if active {
+            p.fill(pane, 8.0, skin.canvas);
+            let hair = rect(pane.x + 10.0, pane.y, (pane.w - 20.0).max(0.0), 1.5);
+            p.fill(hair, 0.8, if self.high_contrast { pal.accent } else { pal.accent.alpha(0.68) });
+        }
+        let header = rect(pane.x + 10.0, pane.y + 12.0, (pane.w - 20.0).max(0.0), 34.0);
+        p.fill(header, 8.0, if active { skin.recessed } else { skin.chrome.alpha(if pal.dark { 0.55 } else { 0.70 }) });
+        p.stroke(header, 8.0, if active { 1.5 } else { 1.0 }, if active { pal.accent.alpha(if self.high_contrast { 1.0 } else { 0.78 }) } else { skin.border });
+        let path_text = fit_text(p, &path.display().to_string(), 12.5, if active { 600 } else { 450 }, (header.w - 24.0).max(0.0));
+        p.text(
+            &path_text,
+            rect(header.x + 12.0, header.y, header.w - 24.0, header.h),
+            TextStyle { size: 12.5, weight: if active { 600 } else { 450 }, align: Align::Left, color: if active { pal.text } else { pal.dim }, wrap: false },
+        );
+
+        let col_y = pane.y + 52.0;
+        let left = pane.x + 12.0;
+        let total = (pane.w - 24.0).max(0.0);
+        let size_w = 58.0;
+        let modified_w = if pane.w < 360.0 { 84.0 } else { 96.0 };
+        let gutter = 16.0;
+        let column_gap = 14.0;
+        let name_w = (total - size_w - modified_w - gutter - column_gap - 22.0).max(60.0);
+        let size_x = left + 24.0 + name_w + gutter;
+        let modified_x = size_x + size_w + column_gap;
+        let header_color = if self.high_contrast { pal.dim } else { pal.dim.alpha(0.80) };
+        p.text(&tr("Name").to_uppercase(), rect(left + 24.0, col_y, name_w, 22.0), TextStyle { size: 10.5, weight: 600, align: Align::Left, color: header_color, wrap: false });
+        p.text(&tr("Size").to_uppercase(), rect(size_x, col_y, size_w, 22.0), TextStyle { size: 10.5, weight: 600, align: Align::Right, color: header_color, wrap: false });
+        p.text(&tr("Modified").to_uppercase(), rect(modified_x, col_y, modified_w, 22.0), TextStyle { size: 10.5, weight: 600, align: Align::Left, color: header_color, wrap: false });
+        p.fill(rect(pane.x + 10.0, col_y + 23.0, (pane.w - 20.0).max(0.0), 1.0), 0.0, skin.line);
+
+        let rows_y = col_y + 26.0;
+        let available_rows = (((pane.y + pane.h - rows_y - 6.0).max(0.0)) / ROW_H).floor() as usize;
+        let visible: Vec<&Entry> = entries.iter().take(available_rows).collect();
+        for (line, entry) in visible.iter().enumerate() {
+            let y = rows_y + line as f32 * ROW_H;
+            let row = rect(pane.x + 7.0, y + 1.0, (pane.w - 14.0).max(0.0), ROW_H - 2.0);
+            let is_selected = selected.is_some_and(|s| s == entry.path.as_path());
+            let is_hover = self.hover.is_some_and(|(mx, my)| row.contains(mx, my));
+            if is_selected {
+                p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
+                p.fill(rect(row.x + 3.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, if self.high_contrast { pal.on_accent } else { pal.accent });
+            } else if is_hover {
+                p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
+            }
+            let on_selected = is_selected && self.high_contrast;
+            let text_color = if on_selected {
+                pal.on_accent
+            } else if is_selected {
+                pal.text
+            } else {
+                pal.text.alpha(0.94)
+            };
+            let secondary = if on_selected { pal.on_accent } else { pal.dim };
+            let icon_color = if on_selected {
+                pal.on_accent
+            } else if entry.folder {
+                if self.high_contrast {
+                    pal.text
+                } else {
+                    skin.folder_icon
+                }
+            } else if self.high_contrast {
+                pal.text
+            } else {
+                file_tint(entry, skin)
+            };
+            p.icon(entry_glyph(entry), rect(pane.x + 17.0, y, 18.0, ROW_H), 14.0, icon_color);
+            let name = fit_text(p, &entry.name, 12.0, if is_selected { 600 } else { 400 }, name_w);
+            p.text(&name, rect(left + 24.0, y, name_w, ROW_H), TextStyle { size: 12.0, weight: if is_selected { 600 } else { 400 }, align: Align::Left, color: text_color, wrap: false });
+            p.text(&size_text(entry), rect(size_x, y, size_w - 10.0, ROW_H), TextStyle { size: 11.0, weight: 400, align: Align::Right, color: secondary, wrap: false });
+            p.text(&modified_text(entry.modified, self.utc_times), rect(modified_x, y, modified_w, ROW_H), TextStyle { size: 11.0, weight: 400, align: Align::Left, color: secondary, wrap: false });
+        }
+        if visible.is_empty() {
+            p.text(tr("This folder is empty"), rect(left, rows_y + 24.0, (pane.w - 28.0).max(0.0), 26.0), TextStyle { size: 12.5, weight: 400, align: Align::Left, color: pal.dim, wrap: false });
+        }
+    }
+
+    fn paint_palette(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette, skin: &Skin) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        let rows = palette.matches.len().clamp(1, 6);
+        let card = Self::palette_card_rect(w, h, rows);
+        p.fill(
+            rect(0.0, 0.0, w, h),
+            0.0,
+            black_alpha(if self.high_contrast {
+                0.58
+            } else if pal.dark {
+                0.44
+            } else {
+                0.30
+            }),
+        );
+        if !self.high_contrast {
+            p.fill(rect(card.x, card.y + 18.0, card.w, card.h), 18.0, black_alpha(0.28));
+            p.fill(rect(card.x, card.y + 10.0, card.w, card.h), 18.0, black_alpha(0.16));
+        }
+        let surface = if self.high_contrast {
+            pal.card
+        } else if pal.dark {
+            rgb(0x1C1F26)
+        } else {
+            rgb(0xFEFEFF)
+        };
+        p.fill(card, 18.0, surface);
+        p.stroke(
+            card,
+            18.0,
+            1.0,
+            if self.high_contrast {
+                pal.line
+            } else if pal.dark {
+                rgb(0xFFFFFF).alpha(0.13)
+            } else {
+                rgb(0x000000).alpha(0.10)
+            },
+        );
+
+        let search = rect(card.x + 18.0, card.y + 14.0, card.w - 36.0, 48.0);
+        p.fill(search, 12.0, if self.high_contrast { pal.card } else { skin.recessed });
+        p.stroke(search, 12.0, 1.0, if self.high_contrast { pal.line } else { skin.border });
+        p.icon(g::SEARCH, rect(search.x + 14.0, search.y, 20.0, search.h), 15.0, pal.dim);
+        if palette.query.is_empty() {
+            p.text(tr("Search commands…"), rect(search.x + 44.0, search.y, search.w - 98.0, search.h), TextStyle { size: 15.0, weight: 450, align: Align::Left, color: pal.dim, wrap: false });
+        } else {
+            p.text(&palette.query, rect(search.x + 44.0, search.y, search.w - 98.0, search.h), TextStyle { size: 15.0, weight: 500, align: Align::Left, color: pal.text, wrap: false });
+        }
+        paint_keycap(p, rect(search.x + search.w - 46.0, search.y + 14.0, 34.0, 22.0), "Esc", pal.dim, pal, self.high_contrast);
+
+        let focused_spec = palette.matches.get(palette.focus).and_then(|m| self.registry.get(m.command));
+        let category = focused_spec.map(|spec| tr(spec.category.label()).to_uppercase()).unwrap_or_else(|| tr("Command palette").to_uppercase());
+        p.text(
+            &category,
+            rect(card.x + 24.0, card.y + 70.0, card.w - 48.0, 20.0),
+            TextStyle { size: 10.5, weight: 600, align: Align::Left, color: if self.high_contrast { pal.dim } else { pal.dim.alpha(0.82) }, wrap: false },
+        );
+
+        if palette.matches.is_empty() {
+            p.text(tr("No matches"), rect(card.x + 24.0, card.y + 102.0, card.w - 48.0, 36.0), TextStyle { size: 13.0, weight: 400, align: Align::Left, color: pal.dim, wrap: false });
+            return;
+        }
+        let list_y = card.y + 92.0;
+        for (index, matched) in palette.matches.iter().take(6).enumerate() {
+            let Some(spec) = self.registry.get(matched.command) else {
+                continue;
+            };
+            let row = rect(card.x + 10.0, list_y + index as f32 * 46.0, card.w - 20.0, 42.0);
+            let focused = index == palette.focus;
+            if focused {
+                let fill = if self.high_contrast {
+                    pal.accent
+                } else if pal.dark {
+                    pal.accent.alpha(0.18)
+                } else {
+                    pal.accent.alpha(0.11)
+                };
+                p.fill(row, 9.0, fill);
+                p.stroke(row, 9.0, 1.0, if self.high_contrast { pal.on_accent } else { pal.accent.alpha(if pal.dark { 0.30 } else { 0.22 }) });
+                p.fill(rect(row.x + 3.0, row.y + 12.0, 3.0, row.h - 24.0), 1.5, if self.high_contrast { pal.on_accent } else { pal.accent });
+            } else if self.hover.is_some_and(|(mx, my)| row.contains(mx, my)) {
+                p.fill(row, 9.0, skin.hover);
+            }
+            let label = tr(spec.label);
+            let keycap_w = if spec.shortcut.is_empty() { 0.0 } else { (p.measure(spec.shortcut, 10.5, 500).max(0.0) + 18.0).min(96.0) };
+            let label_w = (row.w - 28.0 - if keycap_w > 0.0 { keycap_w + 14.0 } else { 0.0 }).max(0.0);
+            let base = if focused && self.high_contrast { pal.on_accent } else { pal.text };
+            let accent = if focused && self.high_contrast {
+                pal.on_accent
+            } else if focused {
+                if pal.dark {
+                    rgb(0xB4D3FF)
+                } else {
+                    rgb(0x1F5FDB)
+                }
+            } else {
+                pal.accent
+            };
+            draw_highlighted(p, label, &matched.positions, rect(row.x + 16.0, row.y, label_w, row.h), 13.0, if focused { 600 } else { 500 }, base, accent);
+            if !spec.shortcut.is_empty() {
+                let x = row.x + row.w - 12.0 - keycap_w;
+                paint_keycap(p, rect(x, row.y + 9.0, keycap_w, 24.0), spec.shortcut, if focused && self.high_contrast { pal.on_accent } else { pal.dim }, pal, self.high_contrast);
+            }
+        }
+    }
+}
+
+fn fit_text(p: &Painter, text: &str, size: f32, weight: u16, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if p.measure(text, size, weight) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    if p.measure(ellipsis, size, weight) > max_width {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if p.measure(&candidate, size, weight) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn paint_keycap(p: &mut Painter, area: Rect, label: &str, color: Color, pal: &Palette, high_contrast: bool) {
+    let fill = if high_contrast {
+        pal.card
+    } else if pal.dark {
+        rgb(0xFFFFFF).alpha(0.06)
+    } else {
+        rgb(0x000000).alpha(0.045)
+    };
+    p.fill(area, 6.0, fill);
+    p.stroke(
+        area,
+        6.0,
+        1.0,
+        if high_contrast {
+            pal.line
+        } else if pal.dark {
+            rgb(0xFFFFFF).alpha(0.10)
+        } else {
+            rgb(0x000000).alpha(0.09)
+        },
+    );
+    p.text(label, area, TextStyle { size: 10.5, weight: 500, align: Align::Center, color, wrap: false });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_highlighted(p: &mut Painter, text: &str, positions: &[usize], area: Rect, size: f32, weight: u16, base: Color, accent: Color) {
+    if positions.is_empty() || text.is_empty() {
+        p.text(text, area, TextStyle { size, weight, align: Align::Left, color: base, wrap: false });
+        return;
+    }
+    let mut sorted = positions.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let chars: Vec<char> = text.chars().collect();
+    if sorted.iter().any(|&pos| pos >= chars.len()) {
+        p.text(text, area, TextStyle { size, weight, align: Align::Left, color: base, wrap: false });
+        return;
+    }
+    // Split into plain/matched runs only where glyph shaping stays intact. ASCII and most
+    // Bengali matches (query on a whole word) take this path; an unsafe boundary (e.g. in the
+    // middle of a conjunct) falls back to a single shaped run plus an underline.
+    let mut highlighted_flags = vec![false; chars.len()];
+    for &pos in &sorted {
+        highlighted_flags[pos] = true;
+    }
+    // Extend a match across following combining marks (e.g. ট্যাব + ে in ট্যাবের) so the accent
+    // run ends at a legal shaping boundary.
+    for index in 0..chars.len() {
+        if highlighted_flags[index] {
+            let mut next = index + 1;
+            while next < chars.len() && bengali_combining(chars[next]) {
+                highlighted_flags[next] = true;
+                next += 1;
+            }
+        }
+    }
+    let mut segments: Vec<(usize, usize, bool)> = Vec::new();
+    let mut start = 0usize;
+    let mut current = highlighted_flags[0];
+    for (index, &highlighted) in highlighted_flags.iter().enumerate().skip(1) {
+        if highlighted != current {
+            segments.push((start, index, current));
+            start = index;
+            current = highlighted;
+        }
+    }
+    segments.push((start, chars.len(), current));
+    let safe = segments.iter().all(|&(from, to, _)| grapheme_boundary_safe(&chars, from) && grapheme_boundary_safe(&chars, to));
+    if safe {
+        p.clip(area);
+        let mut x = area.x;
+        for (from, to, highlighted) in segments {
+            if from >= to {
+                continue;
+            }
+            let segment: String = chars[from..to].iter().collect();
+            let width = p.measure(&segment, size, weight);
+            p.text(&segment, rect(x, area.y, width.max(0.0), area.h), TextStyle { size, weight, align: Align::Left, color: if highlighted { accent } else { base }, wrap: false });
+            x += width;
+        }
+        p.unclip();
+        return;
+    }
+    p.text(text, area, TextStyle { size, weight, align: Align::Left, color: base, wrap: false });
+    let first = sorted[0];
+    let last = *sorted.last().unwrap_or(&first);
+    let prefix: String = chars[..first].iter().collect();
+    let matched: String = chars[first..=last].iter().collect();
+    let prefix_w = p.measure(&prefix, size, weight);
+    let matched_w = p.measure(&matched, size, weight);
+    let underline_w = matched_w.min((area.w - prefix_w).max(0.0));
+    if underline_w > 0.0 {
+        p.fill(rect(area.x + prefix_w, area.y + area.h * 0.72, underline_w, 2.0), 1.0, accent.alpha(0.72));
+    }
+}
+
+fn grapheme_boundary_safe(chars: &[char], index: usize) -> bool {
+    if index == 0 || index >= chars.len() {
+        return true;
+    }
+    // Safe before a new base letter, unsafe before a combining mark or after a virama
+    // (which joins the following consonant into the preceding cluster).
+    !bengali_combining(chars[index]) && chars[index - 1] != '\u{09CD}'
+}
+
+/// Bengali vowel signs, virama, nukta, anusvara/candrabindu and length marks must stay attached
+/// to their consonant cluster so DirectWrite shapes the conjunct correctly.
+fn bengali_combining(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09C4 | 0x09C7..=0x09C8 | 0x09CB..=0x09CE | 0x09D7 | 0x09E2..=0x09E3 | 0x09FE
+    )
 }
 
 fn black_alpha(alpha: f32) -> smooth_core::color::Color {
