@@ -5,10 +5,11 @@ use crate::files_window::{FilesEvent as E, FilesWindow, PointerButton};
 use crate::jobs::{Link, Msg};
 use crate::state::State;
 use smooth_compose::gfx::Gfx;
-use smooth_platform::{clipboard, fileops, util};
+use smooth_platform::{clipboard, fastcopy, fileops, util};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -24,6 +25,17 @@ pub struct Host {
     files_paste_seq: Option<(u64, u32)>,
     files_op_seq: u64,
     files_op_window: u64,
+    transfer_id: u64,
+    #[allow(dead_code)]
+    transfer_progress: Option<fastcopy::TransferProgress>,
+    #[allow(dead_code)]
+    transfer_conflicts: Vec<fastcopy::Conflict>,
+    #[allow(dead_code)]
+    transfer_receipt: Option<fastcopy::TransferReceipt>,
+    #[allow(dead_code)]
+    transfer_error: Option<String>,
+    #[allow(dead_code)]
+    transfer_control: Option<Arc<fastcopy::TransferControl>>,
     quitting: bool,
     background: bool,
     daemon_hwnd: isize,
@@ -41,8 +53,26 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
     gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::zero());
     gfx.shared.set_family("Segoe UI Variable Display");
     let st = State::new();
-    let mut host =
-        Host { gfx, st, link: link.clone(), files: None, files_cut: None, files_paste_seq: None, files_op_seq: 0, files_op_window: 0, quitting: false, background, daemon_hwnd: 0, daemon_hook: None };
+    let mut host = Host {
+        gfx,
+        st,
+        link: link.clone(),
+        files: None,
+        files_cut: None,
+        files_paste_seq: None,
+        files_op_seq: 0,
+        files_op_window: 0,
+        transfer_id: 0,
+        transfer_progress: None,
+        transfer_conflicts: Vec::new(),
+        transfer_receipt: None,
+        transfer_error: None,
+        transfer_control: None,
+        quitting: false,
+        background,
+        daemon_hwnd: 0,
+        daemon_hook: None,
+    };
     if background {
         let daemon = crate::background::create_daemon()?;
         let hook = crate::background::install_hook(daemon)?;
@@ -150,6 +180,9 @@ impl Host {
                     }
                 }
                 Msg::Op(done) => self.files_op_done(done),
+                Msg::TransferStarted { id, conflicts } => self.transfer_started(id, conflicts),
+                Msg::TransferProgress { id, progress } => self.transfer_progress(id, progress),
+                Msg::TransferDone { id, result } => self.transfer_done(id, result),
             }
             if self.quitting {
                 break;
@@ -381,7 +414,7 @@ impl Host {
                 };
                 match clip.effect {
                     smooth_core::files::DropEffect::Copy => {
-                        let _ = self.files_submit(fileops::FileOp::Copy { sources: clip.paths, destination });
+                        let _ = self.files_transfer_submit(fastcopy::TransferMode::Copy, clip.paths, destination);
                     }
                     smooth_core::files::DropEffect::Move => {
                         let mut sources = clip.paths;
@@ -392,7 +425,7 @@ impl Host {
                             }
                         } else {
                             let seq = clip.sequence;
-                            if let Some(op_id) = self.files_submit(fileops::FileOp::Move { sources, destination }) {
+                            if let Some(op_id) = self.files_transfer_submit(fastcopy::TransferMode::Move, sources, destination) {
                                 self.files_paste_seq = Some((op_id, seq));
                             }
                         }
@@ -458,6 +491,97 @@ impl Host {
             return None;
         }
         Some(id)
+    }
+
+    fn files_transfer_submit(&mut self, mode: fastcopy::TransferMode, sources: Vec<PathBuf>, destination: PathBuf) -> Option<u64> {
+        let (session, busy) = self.files.as_ref().map(|w| (w.session(), w.busy()))?;
+        if busy {
+            if let Some(w) = self.files.as_mut() {
+                w.view_mut().set_op_error(Some("Another file operation is still running".into()));
+                let _ = w.repaint(&self.st);
+            }
+            return None;
+        }
+        let id = self.files_op_seq.wrapping_add(1).max(1);
+        self.files_op_seq = id;
+        self.files_op_window = session;
+        let control = Arc::new(fastcopy::TransferControl::new());
+        self.transfer_id = id;
+        self.transfer_control = Some(control.clone());
+        self.transfer_progress = None;
+        self.transfer_conflicts = Vec::new();
+        self.transfer_receipt = None;
+        self.transfer_error = None;
+        if let Some(w) = self.files.as_mut() {
+            w.set_busy(true);
+            w.view_mut().set_op_error(None);
+        }
+        let request = crate::transfer::TransferRequest { mode, sources, destination };
+        if let Err(err) = crate::jobs::files_transfer(&self.link, id, request, control) {
+            self.transfer_control = None;
+            self.transfer_progress = None;
+            self.transfer_conflicts.clear();
+            self.transfer_error = Some(err.clone());
+            if let Some(w) = self.files.as_mut() {
+                w.set_busy(false);
+                w.view_mut().set_op_error(Some(err));
+                let _ = w.repaint(&self.st);
+            }
+            return None;
+        }
+        Some(id)
+    }
+
+    fn transfer_started(&mut self, id: u64, conflicts: Vec<fastcopy::Conflict>) {
+        if id != self.transfer_id {
+            return;
+        }
+        self.transfer_conflicts = conflicts;
+    }
+
+    fn transfer_progress(&mut self, id: u64, progress: fastcopy::TransferProgress) {
+        if id != self.transfer_id {
+            return;
+        }
+        self.transfer_progress = Some(progress);
+    }
+
+    fn transfer_done(&mut self, id: u64, result: std::result::Result<fastcopy::TransferReceipt, String>) {
+        let Some(w) = self.files.as_mut() else { return };
+        if !w.busy() || id != self.files_op_seq || w.session() != self.files_op_window {
+            return;
+        }
+        w.set_busy(false);
+        match result {
+            Ok(receipt) => {
+                let fully_moved = receipt.skipped.is_empty();
+                self.transfer_receipt = Some(receipt);
+                self.transfer_error = None;
+                self.transfer_control = None;
+                w.view_mut().set_op_error(None);
+                if self.files_paste_seq.is_some_and(|(op, _)| op == id) {
+                    if let Some((_, seq)) = self.files_paste_seq.take() {
+                        if fully_moved {
+                            let owner = w.hwnd();
+                            clipboard::clear_if_sequence(owner, seq);
+                            if self.files_cut.as_ref().is_some_and(|(s, _)| *s == seq) {
+                                self.files_cut = None;
+                                w.view_mut().set_cut_paths(Vec::new());
+                            }
+                        }
+                    }
+                }
+                w.refresh();
+            }
+            Err(err) => {
+                self.transfer_error = Some(err.clone());
+                self.transfer_control = None;
+                self.files_paste_seq = None;
+                w.view_mut().set_op_error(Some(err));
+                w.refresh();
+            }
+        }
+        let _ = w.repaint(&self.st);
     }
 
     fn files_op_done(&mut self, done: fileops::OpDone) {

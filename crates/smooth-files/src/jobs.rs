@@ -37,6 +37,9 @@ pub enum Msg {
     Watch { window: u64, folder: PathBuf, watch: u64 },
     Places { window: u64, places: Vec<folder::Place> },
     Op(fileops::OpDone),
+    TransferStarted { id: u64, conflicts: Vec<smooth_platform::fastcopy::Conflict> },
+    TransferProgress { id: u64, progress: smooth_platform::fastcopy::TransferProgress },
+    TransferDone { id: u64, result: Result<smooth_platform::fastcopy::TransferReceipt, String> },
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -63,6 +66,30 @@ pub fn files_watch(link: &Link, window: u64, folder: PathBuf, watch: u64, stop: 
 pub fn files_op(link: &Link, id: u64, op: fileops::FileOp) -> Result<(), String> {
     let post = link.post(Msg::Op);
     fileops::submit(id, op, move |done| post(done))
+}
+
+pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>, emit: E) {
+    let emit = Arc::new(emit);
+    let progress_emit = emit.clone();
+    let progress: smooth_platform::fastcopy::ProgressFn = Arc::new(move |p| {
+        progress_emit(Msg::TransferProgress { id, progress: p });
+    });
+    let planned_emit = emit.clone();
+    let done = crate::transfer::dispatch(request, control, Some(progress), |conflicts| {
+        planned_emit(Msg::TransferStarted { id, conflicts });
+    });
+    emit(Msg::TransferDone { id, result: done });
+}
+
+pub fn files_transfer(link: &Link, id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>) -> Result<(), String> {
+    let link = link.clone();
+    std::thread::Builder::new()
+        .name("files-transfer".into())
+        .spawn(move || {
+            run_transfer(id, request, control, move |msg| link.send(msg));
+        })
+        .map(|_| ())
+        .map_err(|e| format!("Could not start transfer worker: {e}"))
 }
 
 pub fn files_places(link: &Link, window: u64) {

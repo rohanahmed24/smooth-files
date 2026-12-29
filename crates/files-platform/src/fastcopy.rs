@@ -110,6 +110,7 @@ pub struct TransferReceipt {
     pub created: Vec<(PathBuf, PathBuf)>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub shell_fallback: Vec<PathBuf>,
+    pub fallback_pairs: Vec<(PathBuf, PathBuf)>,
     pub skipped: Vec<PathBuf>,
     pub cancelled: bool,
 }
@@ -137,6 +138,7 @@ pub struct TransferPlan {
     pub mkdirs: Vec<PathBuf>,
     pub prune_dirs: Vec<PathBuf>,
     pub shell_fallback: Vec<PathBuf>,
+    pub fallback_pairs: Vec<(PathBuf, PathBuf)>,
     pub skipped: Vec<PathBuf>,
 }
 
@@ -315,6 +317,7 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
         mkdirs: Vec::new(),
         prune_dirs: Vec::new(),
         shell_fallback: Vec::new(),
+        fallback_pairs: Vec::new(),
         skipped: Vec::new(),
     };
     let mut reserved = HashSet::new();
@@ -363,19 +366,60 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
 
 fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, choice: ConflictChoice, reserved: &mut HashSet<PathBuf>, top_level: bool) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("Cannot inspect {}: {e}", src.display()))?;
-    if is_reparse(&meta) {
-        p.shell_fallback.push(src.to_path_buf());
-        return Ok(());
-    }
     let Some(name) = src.file_name() else { return Err("The item has no name".into()) };
     let original_dst = dst_parent.join(name);
-    if src == original_dst {
-        return Err("An item cannot be copied or moved onto itself".into());
-    }
     let existing_dst = std::fs::symlink_metadata(&original_dst).ok();
+    if is_reparse(&meta) {
+        let target = if existing_dst.is_some() {
+            p.conflicts.push(conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() }));
+            match choice {
+                ConflictChoice::Skip => {
+                    p.skipped.push(src.to_path_buf());
+                    return Ok(());
+                }
+                ConflictChoice::KeepBoth => {
+                    let Some(free) = free_sibling(&original_dst, reserved) else { return Err("Could not find a free destination name".into()) };
+                    if !reserved.insert(free.clone()) {
+                        return Err("Two selected items map to the same destination".into());
+                    }
+                    free
+                }
+                ConflictChoice::Replace => original_dst.clone(),
+            }
+        } else {
+            original_dst.clone()
+        };
+        p.shell_fallback.push(src.to_path_buf());
+        p.fallback_pairs.push((src.to_path_buf(), target));
+        return Ok(());
+    }
+    if src == original_dst {
+        if mode == TransferMode::Move {
+            p.skipped.push(src.to_path_buf());
+            return Ok(());
+        }
+        if choice != ConflictChoice::KeepBoth {
+            return Err("An item cannot be copied or moved onto itself".into());
+        }
+    }
     let (dst, replace) = if let Some(dst_meta) = existing_dst {
         if is_reparse(&dst_meta) {
+            let target = match choice {
+                ConflictChoice::Skip => {
+                    p.skipped.push(src.to_path_buf());
+                    return Ok(());
+                }
+                ConflictChoice::KeepBoth => {
+                    let Some(free) = free_sibling(&original_dst, reserved) else { return Err("Could not find a free destination name".into()) };
+                    if !reserved.insert(free.clone()) {
+                        return Err("Two selected items map to the same destination".into());
+                    }
+                    free
+                }
+                ConflictChoice::Replace => original_dst.clone(),
+            };
             p.shell_fallback.push(src.to_path_buf());
+            p.fallback_pairs.push((src.to_path_buf(), target));
             return Ok(());
         }
         p.conflicts.push(conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() }));
@@ -391,6 +435,7 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
             ConflictChoice::Replace => {
                 if meta.is_dir() != dst_meta.is_dir() {
                     p.shell_fallback.push(src.to_path_buf());
+                    p.fallback_pairs.push((src.to_path_buf(), original_dst));
                     return Ok(());
                 }
                 (original_dst.clone(), true)
@@ -412,7 +457,11 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
         if mode == TransferMode::Move {
             p.prune_dirs.push(src.to_path_buf());
         }
-        let entries: Vec<PathBuf> = std::fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))? {
+            entries.push(entry.map_err(|e| format!("Cannot read {}: {e}", src.display()))?.path());
+        }
+        entries.sort();
         for entry in entries {
             add_source(p, &entry, &dst, mode, choice, reserved, false)?;
         }
@@ -671,7 +720,9 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
                         let dw = wide(&job.dst);
                         if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0)) } {
                             if is_fallback_error(&e) {
-                                receipt_m.lock().unwrap().shell_fallback.push(job.src.clone());
+                                let mut r = receipt_m.lock().unwrap();
+                                r.shell_fallback.push(job.src.clone());
+                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
                                 done_files = 0;
                             } else {
                                 *result_err.lock().unwrap() = Some(format!("Cannot move {}: {e}", job.src.display()));
@@ -687,7 +738,9 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
                         let flags = if *replace { MOVEFILE_REPLACE_EXISTING } else { windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0) };
                         if let Err(e) = unsafe { MoveFileExW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), flags) } {
                             if is_fallback_error(&e) {
-                                receipt_m.lock().unwrap().shell_fallback.push(job.src.clone());
+                                let mut r = receipt_m.lock().unwrap();
+                                r.shell_fallback.push(job.src.clone());
+                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
                                 done_files = 0;
                             } else {
                                 *result_err.lock().unwrap() = Some(format!("Cannot move {}: {e}", job.src.display()));
@@ -701,7 +754,9 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
                     JobOp::Copy { move_source, .. } => match copy_one(&job, options, &shared) {
                         Ok((fallback, copied)) => {
                             if fallback {
-                                receipt_m.lock().unwrap().shell_fallback.push(job.src.clone());
+                                let mut r = receipt_m.lock().unwrap();
+                                r.shell_fallback.push(job.src.clone());
+                                r.fallback_pairs.push((job.src.clone(), job.dst.clone()));
                                 done_files = 0;
                             } else if copied {
                                 if *move_source {
@@ -735,6 +790,7 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
     let mut r = receipt_m.lock().unwrap().clone();
     r.skipped = plan.skipped.clone();
     r.shell_fallback.extend(plan.shell_fallback.clone());
+    r.fallback_pairs.extend(plan.fallback_pairs.clone());
     r.cancelled = cancelled.load(Ordering::Acquire) || options.control.is_cancelled();
     if r.cancelled {
         return Err("cancelled".into());
@@ -742,7 +798,9 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
     if let Some(err) = result_err.lock().unwrap().clone() {
         return Err(err);
     }
-    for d in &plan.prune_dirs {
+    let mut prune: Vec<&PathBuf> = plan.prune_dirs.iter().collect();
+    prune.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for d in prune {
         let _ = std::fs::remove_dir(d);
     }
     Ok(r)
@@ -895,7 +953,7 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(std::fs::read(dest.join("big.bin")).unwrap(), original);
         assert_eq!(std::fs::metadata(&src).unwrap().len(), data.len() as u64);
-        let residue: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".smoothfiles-")).collect();
+        let residue: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".sfs-tmp-")).collect();
         assert!(residue.is_empty(), "staging temp left behind");
     }
 

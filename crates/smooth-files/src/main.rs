@@ -11,6 +11,7 @@ mod host;
 mod jobs;
 mod render;
 mod state;
+mod transfer;
 mod ui;
 mod win;
 
