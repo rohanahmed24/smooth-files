@@ -1,0 +1,20 @@
+[package]
+name = "smooth-files"
+description = "Smooth Files — standalone lightweight native Windows 11 file explorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "smooth-files"
+path = "src/main.rs"
+
+[dependencies]
+smooth-core = { package = "files-core", path = "../files-core" }
+smooth-platform = { package = "files-platform", path = "../files-platform" }
+smooth-compose.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

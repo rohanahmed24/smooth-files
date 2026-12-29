@@ -1,0 +1,435 @@
+//! Minimal standalone window host: one Files window, workers, clipboard, UIA and file operations.
+
+use crate::files_view::Outcome;
+use crate::files_window::{FilesEvent as E, FilesWindow, PointerButton};
+use crate::jobs::{Link, Msg};
+use crate::state::State;
+use smooth_compose::gfx::Gfx;
+use smooth_platform::{clipboard, fileops, util};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver};
+use windows::core::*;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub struct Host {
+    gfx: Rc<Gfx>,
+    st: State,
+    link: Link,
+    files: Option<FilesWindow>,
+    files_cut: Option<(u32, Vec<PathBuf>)>,
+    files_paste_seq: Option<(u64, u32)>,
+    files_op_seq: u64,
+    files_op_window: u64,
+    quitting: bool,
+}
+
+pub fn run(folder: PathBuf) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let host_hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Smooth Files host"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)? };
+    let (tx, rx) = channel();
+    let link = Link::new(host_hwnd.0 as isize, tx);
+    let gfx: Rc<Gfx> = Gfx::new()?;
+    gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::zero());
+    gfx.shared.set_family("Segoe UI Variable Display");
+    let st = State::new();
+    let mut host = Host { gfx, st, link: link.clone(), files: None, files_cut: None, files_paste_seq: None, files_op_seq: 0, files_op_window: 0, quitting: false };
+    host.open(folder)?;
+    host.pump(rx)?;
+    if let Some(mut w) = host.files.take() {
+        w.close();
+    }
+    let _ = unsafe { DestroyWindow(host_hwnd) };
+    host.gfx.trim();
+    util::give_back();
+    Ok(())
+}
+
+impl Host {
+    fn open(&mut self, folder: PathBuf) -> Result<()> {
+        let w = crate::files_window::open(folder, None, self.gfx.clone(), &self.st, self.link.clone())?;
+        self.files = Some(w);
+        Ok(())
+    }
+
+    fn pump(&mut self, rx: Receiver<Msg>) -> Result<()> {
+        // Touch the message queue before workers post their first wake-up.
+        let mut msg = MSG::default();
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+        loop {
+            self.drain(rx.try_iter())?;
+            while !self.quitting {
+                let Some((h, e)) = crate::files_window::next_event() else { break };
+                self.on_event(h, e);
+            }
+            if self.quitting {
+                break;
+            }
+            let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if r.0 == 0 {
+                break;
+            }
+            if r.0 == -1 {
+                return Err(Error::from_thread());
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, it: impl Iterator<Item = Msg>) -> Result<()> {
+        for m in it {
+            match m {
+                Msg::Listing { window, id, folder, result } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    let h = w.logical_size().1;
+                    if w.on_listing(window, id, folder, result, h) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                Msg::Watch { window, folder, watch } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    let h = w.logical_size().1;
+                    if w.on_watch(window, folder, watch, h) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                Msg::Places { window, places } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.on_places(window, places) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                Msg::Op(done) => self.files_op_done(done),
+            }
+            if self.quitting {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, h: isize, e: E) {
+        if !self.files.as_ref().is_some_and(|w| w.hwnd() == h) {
+            return;
+        }
+        match e {
+            E::Close => {
+                if let Some(mut w) = self.files.take() {
+                    w.close();
+                }
+                self.gfx.trim();
+                util::give_back();
+                self.quitting = true;
+            }
+            E::Size(..) | E::Dpi(_) => {
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.repaint(&self.st);
+                }
+            }
+            E::Appearance => {
+                self.st.refresh();
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.resync_appearance(&self.st);
+                    let _ = w.repaint(&self.st);
+                }
+            }
+            E::Uia(act) => {
+                let event_path = match &act {
+                    crate::files_uia::UiaAct::Invoke(p) | crate::files_uia::UiaAct::Select(p, _) | crate::files_uia::UiaAct::Focus(p) => p.clone(),
+                };
+                let uia_event = crate::files_uia::event_for(&act);
+                let outcome = {
+                    let Some(w) = self.files.as_mut() else { return };
+                    match act {
+                        crate::files_uia::UiaAct::Invoke(path) => w.view_mut().uia_invoke(&path),
+                        crate::files_uia::UiaAct::Select(path, mode) => w.view_mut().uia_select(&path, mode),
+                        crate::files_uia::UiaAct::Focus(path) => w.view_mut().uia_focus(&path),
+                    }
+                };
+                self.files_outcome(outcome);
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.repaint(&self.st);
+                    if let Some(event) = uia_event {
+                        w.raise_uia_event(&event_path, event);
+                    }
+                }
+            }
+            E::Active(active) => {
+                if !active {
+                    let changed = self.files.as_mut().is_some_and(|w| w.view_mut().focus_lost());
+                    if changed {
+                        if let Some(w) = self.files.as_mut() {
+                            let _ = w.repaint(&self.st);
+                        }
+                    }
+                } else {
+                    self.sync_files_cut();
+                }
+            }
+            E::Release(..) => {}
+            E::ClipboardChanged => self.sync_files_cut(),
+            E::Move(x, y) => {
+                if let Some(w) = self.files.as_mut() {
+                    let s = w.scale();
+                    if w.view_mut().hover_at(x as f32 / s, y as f32 / s) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+            }
+            E::Press(button, x, y) => {
+                let outcome = {
+                    let Some(w) = self.files.as_mut() else { return };
+                    let engine = &self.gfx.shared;
+                    let (lw, lh) = w.logical_size();
+                    let s = w.scale();
+                    w.view_mut().press(
+                        crate::files_view::Pointer {
+                            x: x as f32 / s,
+                            y: y as f32 / s,
+                            w: lw,
+                            h: lh,
+                            right: button == PointerButton::Right,
+                            ctrl: crate::win::held(VK_CONTROL),
+                            shift: crate::win::held(VK_SHIFT),
+                        },
+                        engine,
+                    )
+                };
+                self.files_outcome(outcome);
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.repaint(&self.st);
+                }
+            }
+            E::DoubleClick(button, x, y) => {
+                if button != PointerButton::Left {
+                    return;
+                }
+                let outcome = {
+                    let Some(w) = self.files.as_mut() else { return };
+                    let (lw, lh) = w.logical_size();
+                    let s = w.scale();
+                    w.view_mut().double_click(x as f32 / s, y as f32 / s, lw, lh)
+                };
+                self.files_outcome(outcome);
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.repaint(&self.st);
+                }
+            }
+            E::Wheel(delta) => {
+                let outcome = {
+                    let Some(w) = self.files.as_mut() else { return };
+                    let (_, lh) = w.logical_size();
+                    w.view_mut().wheel(delta, lh)
+                };
+                if outcome != Outcome::None {
+                    if let Some(w) = self.files.as_mut() {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+            }
+            E::Key(vk, false) => {
+                let outcome = {
+                    let Some(w) = self.files.as_mut() else { return };
+                    let (_, lh) = w.logical_size();
+                    w.view_mut().key_with_height(vk, crate::win::held(VK_CONTROL), crate::win::held(VK_SHIFT), crate::win::held(VK_MENU), lh)
+                };
+                self.files_outcome(outcome);
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.repaint(&self.st);
+                }
+            }
+            E::Key(_, true) => {}
+            E::Char(c) => {
+                let Some(w) = self.files.as_mut() else { return };
+                if w.view_mut().char_input(c) != Outcome::None {
+                    let _ = w.repaint(&self.st);
+                }
+            }
+        }
+    }
+
+    fn files_outcome(&mut self, outcome: Outcome) {
+        let clip_owner = self.files.as_ref().map(|w| w.hwnd()).filter(|&h| h != 0).unwrap_or(0);
+        match outcome {
+            Outcome::None | Outcome::Changed | Outcome::Deferred(_) => {}
+            Outcome::Navigate(path) => {
+                if let Some(w) = self.files.as_mut() {
+                    w.show(path, None);
+                }
+            }
+            Outcome::Refresh => {
+                if let Some(w) = self.files.as_mut() {
+                    w.refresh();
+                }
+            }
+            Outcome::OpenPath(path) => util::thread("files-open", move || {
+                let _ = util::open_path(&path);
+            }),
+            Outcome::Explore { path, select } => {
+                let _ = util::explore(&path, select.as_deref());
+            }
+            Outcome::CopyPath(path) => {
+                let _ = clipboard::write(clip_owner, &clipboard::Clip::Text(path.display().to_string()));
+            }
+            Outcome::CopyFiles(paths) => {
+                if clipboard::write_files(clip_owner, &paths, smooth_core::files::DropEffect::Copy).is_some() {
+                    self.files_cut = None;
+                    if let Some(w) = self.files.as_mut() {
+                        w.view_mut().set_cut_paths(Vec::new());
+                        w.view_mut().set_op_error(None);
+                    }
+                } else if let Some(w) = self.files.as_mut() {
+                    w.view_mut().set_op_error(Some("Could not copy the selection to the clipboard".into()));
+                }
+            }
+            Outcome::CutFiles(paths) => {
+                if let Some(seq) = clipboard::write_files(clip_owner, &paths, smooth_core::files::DropEffect::Move) {
+                    self.files_cut = Some((seq, paths.clone()));
+                    if let Some(w) = self.files.as_mut() {
+                        w.view_mut().set_cut_paths(paths);
+                        w.view_mut().set_op_error(None);
+                    }
+                } else if let Some(w) = self.files.as_mut() {
+                    w.view_mut().set_cut_paths(Vec::new());
+                    w.view_mut().set_op_error(Some("Could not cut the selection to the clipboard".into()));
+                }
+            }
+            Outcome::Paste { destination } => {
+                let Some(clip) = clipboard::read_files(clip_owner) else {
+                    if let Some(w) = self.files.as_mut() {
+                        w.view_mut().set_op_error(Some("The clipboard does not contain files".into()));
+                    }
+                    return;
+                };
+                match clip.effect {
+                    smooth_core::files::DropEffect::Copy => {
+                        let _ = self.files_submit(fileops::FileOp::Copy { sources: clip.paths, destination });
+                    }
+                    smooth_core::files::DropEffect::Move => {
+                        let mut sources = clip.paths;
+                        sources.retain(|p| p.parent() != Some(destination.as_path()));
+                        if sources.is_empty() {
+                            if let Some(w) = self.files.as_mut() {
+                                w.view_mut().set_op_error(None);
+                            }
+                        } else {
+                            let seq = clip.sequence;
+                            if let Some(op_id) = self.files_submit(fileops::FileOp::Move { sources, destination }) {
+                                self.files_paste_seq = Some((op_id, seq));
+                            }
+                        }
+                    }
+                }
+            }
+            Outcome::Rename { source, name } => {
+                let _ = self.files_submit(fileops::FileOp::Rename { source, name });
+            }
+            Outcome::NewFolder { folder, base } => {
+                let _ = self.files_submit(fileops::FileOp::NewFolder { folder, base });
+            }
+            Outcome::Delete { paths, permanent } => {
+                let _ = self.files_submit(fileops::FileOp::Delete { paths, permanent });
+            }
+        }
+    }
+
+    fn sync_files_cut(&mut self) {
+        let Some((seq, _)) = self.files_cut else { return };
+        if clipboard::sequence() == seq {
+            return;
+        }
+        self.files_cut = None;
+        if let Some(w) = self.files.as_mut() {
+            if w.view_mut().set_cut_paths(Vec::new()) {
+                let _ = w.repaint(&self.st);
+            }
+        }
+    }
+
+    fn files_submit(&mut self, op: fileops::FileOp) -> Option<u64> {
+        let (session, busy) = self.files.as_ref().map(|w| (w.session(), w.busy()))?;
+        if busy {
+            if let Some(w) = self.files.as_mut() {
+                w.view_mut().set_op_error(Some("Another file operation is still running".into()));
+                let _ = w.repaint(&self.st);
+            }
+            return None;
+        }
+        let id = self.files_op_seq.wrapping_add(1).max(1);
+        self.files_op_seq = id;
+        self.files_op_window = session;
+        if let Some(w) = self.files.as_mut() {
+            w.set_busy(true);
+            w.view_mut().set_op_error(None);
+        }
+        if let Err(err) = crate::jobs::files_op(&self.link, id, op) {
+            if let Some(w) = self.files.as_mut() {
+                w.set_busy(false);
+                w.view_mut().set_op_error(Some(err));
+                let _ = w.repaint(&self.st);
+            }
+            return None;
+        }
+        Some(id)
+    }
+
+    fn files_op_done(&mut self, done: fileops::OpDone) {
+        use fileops::OpKind;
+        let Some(w) = self.files.as_mut() else { return };
+        if !w.busy() || done.id != self.files_op_seq || w.session() != self.files_op_window {
+            return;
+        }
+        w.set_busy(false);
+        match done.result {
+            Ok(outcome) => {
+                w.view_mut().set_op_error(None);
+                match done.kind {
+                    OpKind::NewFolder => {
+                        if let Some(created) = outcome.created {
+                            let parent = created.parent().map(Path::to_path_buf);
+                            let same_folder = parent.as_deref() == Some(w.view_mut().folder());
+                            if same_folder {
+                                w.arm_pending_edit(created.clone());
+                                w.show(parent.unwrap_or_default(), Some(created));
+                            } else {
+                                w.refresh();
+                            }
+                        } else {
+                            w.refresh();
+                        }
+                    }
+                    OpKind::Move => {
+                        if self.files_paste_seq.is_some_and(|(op, _)| op == done.id) {
+                            if let Some((_, seq)) = self.files_paste_seq.take() {
+                                let owner = w.hwnd();
+                                clipboard::clear_if_sequence(owner, seq);
+                                if self.files_cut.as_ref().is_some_and(|(s, _)| *s == seq) {
+                                    self.files_cut = None;
+                                    w.view_mut().set_cut_paths(Vec::new());
+                                }
+                            }
+                        }
+                        w.refresh();
+                    }
+                    _ => w.refresh(),
+                }
+            }
+            Err(err) => {
+                if self.files_paste_seq.is_some_and(|(op, _)| op == done.id) {
+                    self.files_paste_seq = None;
+                }
+                w.view_mut().set_op_error(Some(err));
+                w.refresh();
+            }
+        }
+        let _ = w.repaint(&self.st);
+    }
+}

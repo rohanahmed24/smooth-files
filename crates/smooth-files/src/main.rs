@@ -1,0 +1,114 @@
+//! Smooth Files — standalone native Windows 11 companion explorer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod files_uia;
+mod files_view;
+mod files_window;
+mod host;
+mod jobs;
+mod render;
+mod state;
+mod ui;
+mod win;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn attach_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn home() -> Result<PathBuf, String> {
+    smooth_platform::util::home()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| "Could not resolve the Home folder".to_string())
+}
+
+fn default_lang() -> String {
+    std::env::var("SMOOTH_FILES_LANG").unwrap_or_else(|_| "en".into())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let parsed = match cli::parse(args) {
+        Ok(c) => c,
+        Err(e) if e == "HELP" => cli::Cli::Help,
+        Err(e) => {
+            attach_console();
+            eprintln!("smooth-files: {e}\n\n{}", cli::usage());
+            return ExitCode::from(2);
+        }
+    };
+    match parsed {
+        cli::Cli::Help => {
+            attach_console();
+            println!("{}", cli::usage());
+            ExitCode::SUCCESS
+        }
+        cli::Cli::Version => {
+            attach_console();
+            println!("smooth-files {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        cli::Cli::Render(a) => {
+            if let Err(e) = render::run(&a) {
+                attach_console();
+                eprintln!("smooth-files: render failed: {e}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        cli::Cli::Open(folder) => {
+            let lang = default_lang();
+            if smooth_core::i18n::find(&lang).is_none() {
+                smooth_core::i18n::set_language("en");
+            } else {
+                smooth_core::i18n::set_language(&lang);
+            }
+            let folder = match folder {
+                Some(p) => p,
+                None => match home() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        attach_console();
+                        eprintln!("smooth-files: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+            };
+            // COM/WinRT apartment and dispatcher must live until host teardown; process exit cleans up,
+            // matching the donor render path (explicit RoUninitialize while Gfx is alive crashed at exit).
+            let _queue = unsafe {
+                use windows::Win32::System::WinRT::*;
+                if let Err(e) = RoInitialize(RO_INIT_SINGLETHREADED) {
+                    attach_console();
+                    eprintln!("smooth-files: COM init failed: {e}");
+                    return ExitCode::from(1);
+                }
+                let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+                match CreateDispatcherQueueController(opts) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        attach_console();
+                        eprintln!("smooth-files: dispatcher init failed: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            };
+            match host::run(folder) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    attach_console();
+                    eprintln!("smooth-files: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
