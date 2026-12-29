@@ -1,0 +1,17 @@
+[package]
+name = "files-platform"
+description = "Smooth Files Win32/COM platform layer: folder watching, file operations, clipboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "smooth_platform"
+path = "src/lib.rs"
+
+[dependencies]
+smooth-core = { package = "files-core", path = "../files-core" }
+windows.workspace = true
+windows-core.workspace = true
