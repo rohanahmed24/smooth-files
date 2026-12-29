@@ -1,0 +1,20 @@
+[package]
+name = "files-core"
+description = "Smooth Files pure logic: browsing, commands, validation, clipboard codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "smooth_core"
+path = "src/lib.rs"
+
+[dependencies]
+smooth-shapes.workspace = true
+serde.workspace = true
+miniz_oxide.workspace = true
+
+[build-dependencies]
+miniz_oxide.workspace = true
