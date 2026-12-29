@@ -22,7 +22,10 @@ pub fn run(args: &RenderArgs) -> Result<()> {
     let scale = args.scale;
     let pw = (w as f32 * scale).round().max(1.0) as u32;
     let ph = (h as f32 * scale).round().max(1.0) as u32;
-    let view = crate::files_view::FilesView::fixture();
+    let mut view = crate::files_view::FilesView::fixture();
+    if let Some(kind) = args.menu {
+        view.preview_menu(kind, w as f32, h as f32);
+    }
     let base = crate::files_view::glass_surface(&pal, args.glass);
     let mut last = Vec::new();
     for _ in 0..2 {

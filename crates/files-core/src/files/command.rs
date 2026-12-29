@@ -22,6 +22,7 @@ pub enum FileCommand {
     CopyPath,
     OpenInTerminal,
     RevealInExplorer,
+    OpenInExplorer,
     Properties,
 }
 
@@ -38,7 +39,11 @@ impl FileCommand {
         }
         if ctrl && !alt {
             if shift {
-                return (vk == 0x4E).then_some(Self::NewFolder);
+                return match vk {
+                    0x43 => Some(Self::CopyPath),
+                    0x4E => Some(Self::NewFolder),
+                    _ => None,
+                };
             }
             return match vk {
                 0x41 => Some(Self::SelectAll),
@@ -88,6 +93,7 @@ mod tests {
             (0x58, true, false, false, FileCommand::Cut),
             (0x56, true, false, false, FileCommand::Paste),
             (0x4E, true, true, false, FileCommand::NewFolder),
+            (0x43, true, true, false, FileCommand::CopyPath),
             (0x74, false, false, false, FileCommand::Refresh),
         ];
         for (vk, ctrl, shift, alt, want) in cases {
@@ -100,7 +106,7 @@ mod tests {
         assert_eq!(FileCommand::shortcut(0x2E, false, true, false), Some(FileCommand::DeletePermanently));
         assert_eq!(FileCommand::shortcut(0x4E, true, true, false), Some(FileCommand::NewFolder));
         assert_eq!(FileCommand::shortcut(0x4E, true, false, false), None);
-        assert_eq!(FileCommand::shortcut(0x43, true, true, false), None);
+        assert_eq!(FileCommand::shortcut(0x43, true, true, false), Some(FileCommand::CopyPath));
         assert_eq!(FileCommand::shortcut(0x25, false, false, false), None);
         assert_eq!(FileCommand::shortcut(0x25, true, false, true), None);
         assert_eq!(FileCommand::shortcut(0x71, false, true, false), None);

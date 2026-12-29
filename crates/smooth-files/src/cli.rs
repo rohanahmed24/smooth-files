@@ -1,5 +1,6 @@
 //! Pure CLI and folder-URI parsing. No filesystem or network probes happen here.
 
+use crate::context_menu::MenuKind;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -18,6 +19,7 @@ pub struct RenderArgs {
     pub scale: f32,
     pub glass: bool,
     pub narrow: bool,
+    pub menu: Option<MenuKind>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +32,7 @@ pub enum Cli {
 
 pub fn usage() -> &'static str {
     "Smooth Files — standalone companion file explorer for Smooth\n\n\
-     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow]\n\n\
+     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas]\n\n\
      With no folder, Home opens. A folder may be an absolute native path, a UNC path, or a file:/// URI.\n\
      Exit codes: 0 ok, 1 runtime error, 2 invalid arguments."
 }
@@ -163,6 +165,7 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
     let mut scale = 1.0f32;
     let mut glass = false;
     let mut narrow = false;
+    let mut menu: Option<MenuKind> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -192,6 +195,15 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
             }
             "--glass" => glass = true,
             "--narrow" => narrow = true,
+            "--menu" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "--menu needs a value".to_string())?.to_string_lossy();
+                menu = Some(match v.as_ref() {
+                    "item" => MenuKind::Item,
+                    "canvas" => MenuKind::Canvas,
+                    _ => return Err(format!("Unsupported menu preview: {v}")),
+                });
+            }
             "-h" | "--help" => return Err("HELP".into()),
             x if x.starts_with('-') => return Err(format!("Unknown render option: {x}")),
             _ => {
@@ -204,7 +216,7 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
         i += 1;
     }
     let out = out.ok_or_else(|| "--render needs an output path".to_string())?;
-    Ok(RenderArgs { out, theme, lang, scale, glass, narrow })
+    Ok(RenderArgs { out, theme, lang, scale, glass, narrow, menu })
 }
 
 /// Parse full argv (without the executable name).
@@ -276,11 +288,12 @@ mod tests {
 
     #[test]
     fn render_options_validate() {
-        let c = parse(["--render", "out.png", "--theme", "light", "--lang", "bn", "--scale", "1.5", "--glass", "--narrow"].map(os)).unwrap();
-        assert_eq!(c, Cli::Render(RenderArgs { out: "out.png".into(), theme: Theme::Light, lang: "bn".into(), scale: 1.5, glass: true, narrow: true }));
+        let c = parse(["--render", "out.png", "--theme", "light", "--lang", "bn", "--scale", "1.5", "--glass", "--narrow", "--menu", "item"].map(os)).unwrap();
+        assert_eq!(c, Cli::Render(RenderArgs { out: "out.png".into(), theme: Theme::Light, lang: "bn".into(), scale: 1.5, glass: true, narrow: true, menu: Some(MenuKind::Item) }));
         assert!(parse(["--render", "out.png", "--scale", "0"].map(os)).is_err());
         assert!(parse(["--render", "out.png", "--scale", "NaN"].map(os)).is_err());
         assert!(parse(["--render", "out.png", "--lang", "xx"].map(os)).is_err());
         assert!(parse(["--render", "--theme", "dark"].map(os)).is_err());
+        assert!(parse(["--render", "out.png", "--menu", "other"].map(os)).is_err());
     }
 }

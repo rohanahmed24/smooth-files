@@ -299,6 +299,12 @@ fn preferred_drop_effect_format() -> Option<u32> {
     (f != 0).then_some(f)
 }
 
+/// Cheap capability probe used before opening the menu or handling shortcuts. Does not open the
+/// clipboard, so another process holding it cannot stall the UI thread.
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
 /// Read CF_HDROP + Preferred DropEffect. The clipboard is held only while copying the handles'
 /// contents; CF_HDROP names are decoded strictly from their Unicode payload.
 pub fn read_files(owner: isize) -> Option<FileClip> {

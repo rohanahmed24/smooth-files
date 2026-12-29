@@ -175,7 +175,10 @@ impl Host {
                 }
             }
             E::Release(..) => {}
-            E::ClipboardChanged => self.sync_files_cut(),
+            E::ClipboardChanged => {
+                self.refresh_clipboard_capability();
+                self.sync_files_cut();
+            }
             E::Move(x, y) => {
                 if let Some(w) = self.files.as_mut() {
                     let s = w.scale();
@@ -185,6 +188,7 @@ impl Host {
                 }
             }
             E::Press(button, x, y) => {
+                self.refresh_clipboard_capability();
                 let outcome = {
                     let Some(w) = self.files.as_mut() else { return };
                     let engine = &self.gfx.shared;
@@ -236,6 +240,7 @@ impl Host {
                 }
             }
             E::Key(vk, false) => {
+                self.refresh_clipboard_capability();
                 let outcome = {
                     let Some(w) = self.files.as_mut() else { return };
                     let (_, lh) = w.logical_size();
@@ -273,12 +278,18 @@ impl Host {
             Outcome::OpenPath(path) => util::thread("files-open", move || {
                 let _ = util::open_path(&path);
             }),
-            Outcome::Explore { path, select } => {
+            Outcome::Explore { path, select } => util::thread("files-explore", move || {
                 let _ = util::explore(&path, select.as_deref());
-            }
+            }),
             Outcome::CopyPath(path) => {
                 let _ = clipboard::write(clip_owner, &clipboard::Clip::Text(path.display().to_string()));
             }
+            Outcome::CopyPathText(text) => {
+                let _ = clipboard::write(clip_owner, &clipboard::Clip::Text(text));
+            }
+            Outcome::OpenTerminal(path) => util::thread("files-terminal", move || {
+                let _ = util::open_terminal(&path);
+            }),
             Outcome::CopyFiles(paths) => {
                 if clipboard::write_files(clip_owner, &paths, smooth_core::files::DropEffect::Copy).is_some() {
                     self.files_cut = None;
@@ -341,7 +352,16 @@ impl Host {
         }
     }
 
+    fn refresh_clipboard_capability(&mut self) {
+        let has = clipboard::has_files();
+        let Some(w) = self.files.as_mut() else { return };
+        if w.view_mut().set_clipboard_has_files(has) {
+            let _ = w.repaint(&self.st);
+        }
+    }
+
     fn sync_files_cut(&mut self) {
+        self.refresh_clipboard_capability();
         let Some((seq, _)) = self.files_cut else { return };
         if clipboard::sequence() == seq {
             return;

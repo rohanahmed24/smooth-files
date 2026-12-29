@@ -1,4 +1,5 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
+use crate::context_menu::{self, MenuEntry, MenuKind, MenuLayout};
 use crate::ui::g;
 use smooth_compose::painter::Shared;
 use smooth_compose::{Align, Painter, TextStyle};
@@ -60,8 +61,6 @@ pub const TOOLBAR: f32 = 40.0;
 pub const COLUMN: f32 = 28.0;
 pub const STATUS: f32 = 26.0;
 pub const ROW_H: f32 = 34.0;
-const MENU_W: f32 = 232.0;
-const MENU_H: f32 = 30.0;
 const CRUMB_GAP: f32 = 18.0;
 const CRUMB_PILL_X: f32 = 122.0;
 const CRUMB_TEXT_X: f32 = CRUMB_PILL_X + 11.0;
@@ -98,6 +97,8 @@ pub enum Outcome {
     OpenPath(PathBuf),
     Explore { path: PathBuf, select: Option<PathBuf> },
     CopyPath(PathBuf),
+    CopyPathText(String),
+    OpenTerminal(PathBuf),
     Refresh,
     Deferred(FileCommand),
     CopyFiles(Vec<PathBuf>),
@@ -116,10 +117,10 @@ struct Request {
 
 #[derive(Clone, Debug)]
 struct Menu {
-    x: f32,
-    y: f32,
-    target: PathBuf,
-    folder: bool,
+    kind: MenuKind,
+    entries: Vec<MenuEntry>,
+    layout: MenuLayout,
+    focus: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +259,8 @@ pub struct FilesView {
     cut_paths: HashSet<PathBuf>,
     op_error: Option<String>,
     clipboard_owner: isize,
+    viewport: std::cell::Cell<(f32, f32)>,
+    clipboard_has_files: bool,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -309,6 +312,8 @@ impl FilesView {
             cut_paths: HashSet::new(),
             op_error: None,
             clipboard_owner: 0,
+            viewport: std::cell::Cell::new((1000.0, 680.0)),
+            clipboard_has_files: false,
         }
     }
 
@@ -318,6 +323,24 @@ impl FilesView {
 
     pub fn set_clipboard_owner(&mut self, owner: isize) {
         self.clipboard_owner = owner;
+    }
+
+    /// Host refreshes this capability before Press/Key instead of waiting for WM_CLIPBOARDUPDATE.
+    /// If a menu is open, rebuild it in place and keep focus on the same action when still enabled.
+    pub fn set_clipboard_has_files(&mut self, on: bool) -> bool {
+        if self.clipboard_has_files == on {
+            return false;
+        }
+        self.clipboard_has_files = on;
+        if self.menu.is_some() {
+            let selected = self.selected_paths().len();
+            if let Some(menu) = self.menu.as_mut() {
+                let focused = menu.entries.get(menu.focus).map(|e| e.action);
+                menu.entries = context_menu::entries(menu.kind, selected, on);
+                menu.focus = focused.and_then(|action| menu.entries.iter().position(|e| e.action == action && e.enabled)).or_else(|| context_menu::first_enabled(&menu.entries)).unwrap_or(0);
+            }
+        }
+        true
     }
 
     /// Cut rows are dimmed only while the owning clipboard payload is still current.
@@ -339,7 +362,7 @@ impl FilesView {
 
     /// Cancel inline edit and delete confirmation (focus loss, view teardown, navigation).
     pub fn focus_lost(&mut self) -> bool {
-        self.editor.take().is_some() | self.confirm_delete.take().is_some()
+        self.editor.take().is_some() | self.confirm_delete.take().is_some() | self.menu.take().is_some()
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
@@ -389,11 +412,20 @@ impl FilesView {
     /// Tracks pointer position for hover fills; returns true when the position changed.
     pub fn hover_at(&mut self, x: f32, y: f32) -> bool {
         let next = Some((x, y));
-        if self.hover == next {
-            return false;
+        let changed = self.hover != next;
+        if changed {
+            self.hover = next;
         }
-        self.hover = next;
-        true
+        let mut focus_changed = false;
+        if let Some(menu) = self.menu.as_mut() {
+            if let Some(index) = menu.layout.hit(x, y) {
+                if menu.entries.get(index).is_some_and(|e| e.enabled) && menu.focus != index {
+                    menu.focus = index;
+                    focus_changed = true;
+                }
+            }
+        }
+        changed || focus_changed
     }
 
     /// Deterministic fixture for tests and the render harness; never reads the real filesystem.
@@ -842,10 +874,11 @@ impl FilesView {
             return Outcome::Changed;
         }
         if let Some(menu) = self.menu.clone() {
-            let mr = rect(menu.x, menu.y, MENU_W, MENU_H * 5.0 + 8.0);
-            if mr.contains(x, y) {
-                let index = (((y - menu.y - 4.0) / MENU_H).floor() as isize).clamp(0, 4) as usize;
-                return self.menu_action(index);
+            if menu.layout.rect.contains(x, y) {
+                if let Some(index) = menu.layout.hit(x, y) {
+                    return self.activate_menu_index(index);
+                }
+                return Outcome::None;
             }
             self.menu = None;
             return Outcome::Changed;
@@ -863,27 +896,23 @@ impl FilesView {
         let sidebar = Self::sidebar_width(w);
         let rows_y = HEADER + TOOLBAR + COLUMN;
         let rows = Self::rows_for(h);
-        if self.body() == Body::Rows && x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
+        if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
             if let Some(pos) = self.row_position(x, y, w, h, rows) {
                 if right {
-                    let entry = self.entry_at_position(pos);
-                    if let Some(entry) = entry {
-                        let is_selected = self.browser.visible_indices().get(pos).is_some_and(|&index| self.browser.is_selected(index));
-                        if !is_selected {
-                            self.browser.click(pos, false, false);
-                        }
-                        let mx = x.min((w - MENU_W - 8.0).max(0.0));
-                        let my = y.min((h - (MENU_H * 5.0 + 8.0) - 8.0).max(0.0));
-                        self.menu = Some(Menu { x: mx, y: my, target: entry.path, folder: entry.folder });
-                        self.filter_focus = false;
+                    if self.entry_at_position(pos).is_some() {
+                        self.item_menu_from_row(pos, x, y, w, h);
                         return Outcome::Changed;
                     }
-                } else {
+                } else if self.body() == Body::Rows {
                     self.browser.click(pos, ctrl, shift);
                     self.filter_focus = false;
                     self.focus_visible = true;
                     return Outcome::Changed;
                 }
+            }
+            if right && self.body() != Body::Error {
+                self.open_menu_at(MenuKind::Canvas, x, y, w, h);
+                return Outcome::Changed;
             }
         }
         let outcome = self.press_caption_button(pointer, shared);
@@ -934,42 +963,111 @@ impl FilesView {
         (pos < range.end).then_some(pos)
     }
 
-    fn menu_action(&mut self, index: usize) -> Outcome {
-        let Some(menu) = self.menu.take() else {
+    /// Right-click rule: an already-selected row keeps the whole selection; a different row becomes
+    /// the only selected row before the anchored menu opens.
+    fn item_menu_from_row(&mut self, pos: usize, x: f32, y: f32, w: f32, h: f32) {
+        let is_selected = self.browser.visible_indices().get(pos).is_some_and(|&index| self.browser.is_selected(index));
+        if !is_selected {
+            self.browser.click(pos, false, false);
+        }
+        self.open_menu_at(MenuKind::Item, x, y, w, h);
+    }
+
+    fn open_menu_at(&mut self, kind: MenuKind, x: f32, y: f32, w: f32, h: f32) {
+        let selected = self.selected_paths().len();
+        let entries = context_menu::entries(kind, selected, self.clipboard_has_files);
+        let layout = context_menu::layout(x, y, w, h, &entries);
+        let focus = context_menu::first_enabled(&entries).unwrap_or(0);
+        self.menu = Some(Menu { kind, entries, layout, focus });
+        self.filter_focus = false;
+        self.location_focus = false;
+        self.location_text.clear();
+    }
+
+    fn activate_menu_index(&mut self, index: usize) -> Outcome {
+        let Some(menu) = self.menu.as_ref() else {
             return Outcome::None;
         };
-        match index {
-            0 => {
-                if menu.folder {
-                    self.browser.navigate(menu.target.clone());
-                    self.scroll_top = 0;
-                    Outcome::Navigate(menu.target)
-                } else {
-                    Outcome::OpenPath(menu.target)
-                }
+        let Some(entry) = menu.entries.get(index) else {
+            return Outcome::None;
+        };
+        if !entry.enabled {
+            return Outcome::None;
+        }
+        let action = entry.action;
+        self.menu = None;
+        match action.command() {
+            Some(command) => self.dispatch_command(command),
+            None => Outcome::None,
+        }
+    }
+
+    fn move_menu_focus(&mut self, dir: i32) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        let Some(next) = context_menu::step(&menu.entries, menu.focus, dir) else {
+            return false;
+        };
+        if next == menu.focus {
+            return false;
+        }
+        menu.focus = next;
+        true
+    }
+
+    fn menu_focus_edge(&mut self, first_edge: bool) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        let next = if first_edge { context_menu::first(&menu.entries) } else { context_menu::last(&menu.entries) };
+        match next {
+            Some(next) if next != menu.focus => {
+                menu.focus = next;
+                true
             }
-            1 => {
-                if menu.folder {
-                    Outcome::Explore { path: menu.target, select: None }
-                } else {
-                    let parent = menu.target.parent().map(Path::to_path_buf).unwrap_or_else(|| self.browser.folder().to_path_buf());
-                    Outcome::Explore { path: parent, select: Some(menu.target) }
-                }
-            }
-            2 => {
-                let parent = menu.target.parent().map(Path::to_path_buf).unwrap_or_else(|| self.browser.folder().to_path_buf());
-                Outcome::Explore { path: parent, select: Some(menu.target) }
-            }
-            3 => Outcome::CopyPath(menu.target),
-            _ => {
-                if let Some(entry) = self.browser.entries().iter().find(|e| e.path == menu.target).cloned() {
-                    self.properties = Some(Properties { name: entry.name, path: entry.path, folder: entry.folder, size: entry.size, modified: entry.modified });
-                    Outcome::Changed
-                } else {
-                    Outcome::None
+            _ => false,
+        }
+    }
+
+    fn keyboard_menu(&mut self) -> Outcome {
+        let (vw, vh) = self.viewport.get();
+        if self.body() == Body::Rows {
+            if let Some(pos) = self.browser.cursor_position() {
+                if let Some(&index) = self.browser.visible_indices().get(pos) {
+                    if !self.browser.is_selected(index) {
+                        self.browser.click(pos, false, false);
+                    }
+                    let rows = Self::rows_for(vh);
+                    let range = self.view_range(rows);
+                    if pos >= range.start && pos < range.end {
+                        let rows_y = HEADER + TOOLBAR + COLUMN;
+                        let ax = Self::sidebar_width(vw) + 40.0;
+                        let ay = rows_y + (pos - range.start) as f32 * ROW_H + ROW_H;
+                        self.open_menu_at(MenuKind::Item, ax, ay, vw, vh);
+                        return Outcome::Changed;
+                    }
                 }
             }
         }
+        self.open_menu_at(MenuKind::Canvas, vw * 0.5, vh * 0.5, vw, vh);
+        Outcome::Changed
+    }
+
+    /// Deterministic fixture hook for `--render --menu item|canvas`; never probes the real clipboard.
+    pub fn preview_menu(&mut self, kind: MenuKind, w: f32, h: f32) {
+        self.viewport.set((w, h));
+        self.clipboard_has_files = true;
+        if kind == MenuKind::Item && self.selected_paths().is_empty() {
+            if let Some(pos) = self.browser.cursor_position() {
+                self.browser.click(pos, false, false);
+            }
+        }
+        let (ax, ay) = match kind {
+            MenuKind::Item => (w * 0.46, 150.0),
+            MenuKind::Canvas => (w * 0.58, 140.0),
+        };
+        self.open_menu_at(kind, ax, ay, w, h);
     }
 
     pub fn wheel(&mut self, delta: i32, h: f32) -> Outcome {
@@ -1032,6 +1130,7 @@ impl FilesView {
         self.filter_focus = false;
         self.location_focus = false;
         self.location_text.clear();
+        self.menu = None;
         Outcome::Navigate(path)
     }
 
@@ -1117,6 +1216,61 @@ impl FilesView {
                     Outcome::Changed
                 }
             }
+            FileCommand::Open => {
+                let paths = self.selected_paths();
+                if paths.len() != 1 {
+                    return Outcome::None;
+                }
+                let path = paths[0].clone();
+                let is_folder = self.browser.entries().iter().find(|e| e.path == path).is_some_and(|e| e.folder);
+                if is_folder {
+                    if path != *self.browser.folder() {
+                        self.browser.navigate(path.clone());
+                        self.scroll_top = 0;
+                    }
+                    self.finish_navigation(path)
+                } else {
+                    Outcome::OpenPath(path)
+                }
+            }
+            FileCommand::CopyPath => {
+                let paths = self.selected_paths();
+                match paths.len() {
+                    0 => Outcome::None,
+                    1 => Outcome::CopyPath(paths[0].clone()),
+                    _ => Outcome::CopyPathText(paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n")),
+                }
+            }
+            FileCommand::OpenInTerminal => {
+                let paths = self.selected_paths();
+                let current = self.browser.folder().to_path_buf();
+                let folder = if paths.len() == 1 {
+                    let entry = self.browser.entries().iter().find(|e| e.path == paths[0]);
+                    if entry.is_some_and(|e| e.folder) {
+                        paths[0].clone()
+                    } else {
+                        paths[0].parent().map(Path::to_path_buf).unwrap_or(current)
+                    }
+                } else {
+                    current
+                };
+                Outcome::OpenTerminal(folder)
+            }
+            FileCommand::RevealInExplorer => {
+                let current = self.browser.folder().to_path_buf();
+                let paths = self.selected_paths();
+                if paths.len() == 1 {
+                    let target = paths[0].clone();
+                    if let Some(parent) = target.parent() {
+                        Outcome::Explore { path: parent.to_path_buf(), select: Some(target) }
+                    } else {
+                        Outcome::Explore { path: target, select: None }
+                    }
+                } else {
+                    Outcome::Explore { path: current, select: None }
+                }
+            }
+            FileCommand::OpenInExplorer => Outcome::Explore { path: self.browser.folder().to_path_buf(), select: None },
             other => Outcome::Deferred(other),
         }
     }
@@ -1130,11 +1284,23 @@ impl FilesView {
             return Outcome::None;
         }
         if self.menu.is_some() {
-            if vk == 0x1B {
+            if vk == 0x1B || (vk == 0x5D && !ctrl && !alt) || (vk == 0x79 && shift && !ctrl && !alt) {
                 self.menu = None;
                 return Outcome::Changed;
             }
-            return Outcome::None;
+            match vk {
+                0x26 => return if self.move_menu_focus(-1) { Outcome::Changed } else { Outcome::None },
+                0x28 => return if self.move_menu_focus(1) { Outcome::Changed } else { Outcome::None },
+                0x24 => return if self.menu_focus_edge(true) { Outcome::Changed } else { Outcome::None },
+                0x23 => return if self.menu_focus_edge(false) { Outcome::Changed } else { Outcome::None },
+                0x0D | 0x20 => {
+                    let Some(index) = self.menu.as_ref().map(|m| m.focus) else {
+                        return Outcome::None;
+                    };
+                    return self.activate_menu_index(index);
+                }
+                _ => return Outcome::None,
+            }
         }
         if let Some(confirm) = self.confirm_delete.as_mut() {
             match vk {
@@ -1298,6 +1464,9 @@ impl FilesView {
         if self.filter_focus && !matches!(vk, 0x26 | 0x28 | 0x24 | 0x23 | 0x21 | 0x22 | 0x0D | 0x09 | 0x25 | 0x27) {
             return Outcome::None;
         }
+        if vk == 0x5D || (vk == 0x79 && shift && !ctrl && !alt) {
+            return self.keyboard_menu();
+        }
         if let Some(command) = FileCommand::shortcut(vk, ctrl, shift, alt) {
             return self.dispatch_command(command);
         }
@@ -1409,6 +1578,7 @@ impl FilesView {
     }
 
     pub fn paint(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette) {
+        self.viewport.set((w, h));
         let sidebar = Self::sidebar_width(w);
         let filter = Self::filter_rect(w);
         let skin = Skin::new(pal, self.high_contrast);
@@ -1682,14 +1852,64 @@ impl FilesView {
         let status = self.status_text();
         text!(&status, rect(sidebar + 14.0, sy, (w - sidebar - 28.0).max(0.0), STATUS), 11.5, 400, pal.dim, Align::Left);
 
-        // Context menu.
+        // Fluent context menu: floating card, hairline border, hover pill, shortcut hints and dividers.
         if let Some(menu) = &self.menu {
-            let r = rect(menu.x, menu.y, MENU_W, MENU_H * 5.0 + 8.0);
-            p.fill(r, 10.0, pal.solid);
-            p.stroke(r, 10.0, 1.0, pal.line);
-            let labels = [tr("Open"), tr("Open in Windows Explorer"), tr("Show in folder"), tr("Copy path"), tr("Properties")];
-            for (i, label) in labels.iter().enumerate() {
-                text!(label, rect(r.x + 14.0, r.y + 4.0 + i as f32 * MENU_H, r.w - 28.0, MENU_H), 12.5, 400, pal.text, Align::Left);
+            let r = menu.layout.rect;
+            let surface = if self.high_contrast {
+                pal.card
+            } else if pal.dark {
+                rgb(0x1F2228).alpha(0.98)
+            } else {
+                rgb(0xFCFCFD).alpha(0.98)
+            };
+            if !self.high_contrast {
+                p.fill(rect(r.x, r.y + 3.0, r.w, r.h), 11.0, black_alpha(0.20));
+            }
+            p.fill(r, 11.0, surface);
+            p.stroke(r, 11.0, 1.0, if self.high_contrast { pal.line } else { skin.border });
+            for sep in &menu.layout.separators {
+                p.fill(rect(r.x + 10.0, *sep, (r.w - 20.0).max(0.0), 1.0), 0.0, skin.line);
+            }
+            for (i, entry) in menu.entries.iter().enumerate() {
+                let row = menu.layout.items[i];
+                let hot = entry.enabled && menu.focus == i;
+                if hot {
+                    let pill = if self.high_contrast {
+                        pal.accent
+                    } else if pal.dark {
+                        rgb(0xFFFFFF).alpha(0.10)
+                    } else {
+                        rgb(0x000000).alpha(0.06)
+                    };
+                    p.fill(row, 6.0, pill);
+                }
+                let on_pill = hot && self.high_contrast;
+                let fg = if !entry.enabled {
+                    if self.high_contrast {
+                        pal.faint
+                    } else {
+                        pal.faint.alpha(0.75)
+                    }
+                } else if on_pill {
+                    pal.on_accent
+                } else {
+                    pal.text
+                };
+                let hint = if !entry.enabled {
+                    if self.high_contrast {
+                        pal.faint
+                    } else {
+                        pal.faint.alpha(0.65)
+                    }
+                } else if on_pill {
+                    pal.on_accent
+                } else {
+                    pal.dim
+                };
+                text!(entry.label, rect(row.x + 10.0, row.y, (row.w - 94.0).max(0.0), row.h), 12.5, 400, fg, Align::Left);
+                if !entry.shortcut.is_empty() {
+                    text!(entry.shortcut, rect(row.x + row.w - 86.0, row.y, 78.0, row.h), 11.0, 400, hint, Align::Right);
+                }
             }
         }
         if let Some(props) = &self.properties {
@@ -2061,6 +2281,130 @@ mod tests {
                 assert!(hint.contrast(scene) >= 4.5, "hint contrast dark={dark}: {}", hint.contrast(scene));
             }
         }
+    }
+
+    fn visible_pos(view: &FilesView, name: &str) -> usize {
+        let entries = view.browser.entries();
+        let index = entries.iter().position(|e| e.name == name).expect("fixture row");
+        view.browser.visible_indices().iter().position(|&i| i == index).expect("visible row")
+    }
+
+    #[test]
+    fn right_click_preserves_multi_selection_and_collapses_on_other_row() {
+        let mut v = FilesView::fixture();
+        let readme = v.folder().join("README.md");
+        let cargo = v.folder().join("Cargo.toml");
+        v.browser.select_path(&cargo, smooth_core::files::browse::SelectionMode::Add);
+        assert_eq!(v.selected_paths().len(), 2);
+        let pos = visible_pos(&v, "README.md");
+        v.item_menu_from_row(pos, 300.0, 200.0, 1000.0, 680.0);
+        assert_eq!(v.selected_paths().len(), 2);
+        assert!(matches!(v.menu, Some(Menu { kind: MenuKind::Item, .. })));
+        assert!(v.menu.as_ref().is_some_and(|m| m.entries.iter().find(|e| e.action == context_menu::MenuAction::Open).is_some_and(|e| !e.enabled)));
+        assert!(v.menu.as_ref().is_some_and(|m| m.entries.iter().find(|e| e.action == context_menu::MenuAction::Rename).is_some_and(|e| !e.enabled)));
+
+        let other = visible_pos(&v, "design");
+        v.item_menu_from_row(other, 300.0, 200.0, 1000.0, 680.0);
+        assert_eq!(v.selected_paths(), vec![readme.parent().unwrap().join("design")]);
+        assert!(v.menu.as_ref().is_some_and(|m| m.entries.iter().find(|e| e.action == context_menu::MenuAction::Open).is_some_and(|e| e.enabled)));
+    }
+
+    #[test]
+    fn context_menu_keyboard_opens_navigates_skips_disabled_and_closes() {
+        let mut v = FilesView::fixture();
+        v.viewport.set((1000.0, 680.0));
+        assert_eq!(v.key(0x79, false, true, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        let m = v.menu.as_ref().expect("Shift+F10 menu");
+        assert_eq!(m.kind, MenuKind::Item);
+        let focus0 = m.focus;
+        assert_eq!(m.entries[focus0].action, context_menu::MenuAction::Open);
+        // Open(0) → Copy(1) → Cut(2) → Rename(4), skipping disabled Paste(3).
+        assert_eq!(v.key(0x28, false, false, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        assert_eq!(v.menu.as_ref().unwrap().focus, 1);
+        assert_eq!(v.key(0x28, false, false, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        assert_eq!(v.menu.as_ref().unwrap().entries[v.menu.as_ref().unwrap().focus].action, context_menu::MenuAction::Cut);
+        assert_eq!(v.key(0x28, false, false, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        assert_eq!(v.menu.as_ref().unwrap().entries[v.menu.as_ref().unwrap().focus].action, context_menu::MenuAction::Rename);
+        // Clicking a disabled entry leaves the menu open and returns None.
+        assert_eq!(v.activate_menu_index(3), Outcome::None);
+        assert!(v.menu.is_some());
+        // Esc closes without touching the selection.
+        assert_eq!(v.key(0x1B, false, false, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        assert!(v.menu.is_none());
+        // VK_APPS also opens; clipboard capability refresh enables Paste in place.
+        assert_eq!(v.key(0x5D, false, false, false, FilesView::rows_for(680.0)), Outcome::Changed);
+        assert!(v.set_clipboard_has_files(true));
+        assert!(v.menu.as_ref().is_some_and(|m| m.entries.iter().find(|e| e.action == context_menu::MenuAction::Paste).is_some_and(|e| e.enabled)));
+        assert!(v.focus_lost());
+        assert!(v.menu.is_none());
+    }
+
+    #[test]
+    fn canvas_menu_has_no_item_actions_and_opens_on_centered_keyboard_request() {
+        let mut v = FilesView::fixture();
+        v.viewport.set((640.0, 420.0));
+        v.browser.clear_selection();
+        v.menu = None;
+        let out = v.key(0x5D, false, false, false, FilesView::rows_for(420.0));
+        assert_eq!(out, Outcome::Changed);
+        let m = v.menu.as_ref().expect("canvas menu");
+        assert_eq!(m.kind, MenuKind::Canvas);
+        assert_eq!(
+            m.entries.iter().map(|e| e.action).collect::<Vec<_>>(),
+            vec![
+                context_menu::MenuAction::Paste,
+                context_menu::MenuAction::NewFolder,
+                context_menu::MenuAction::Refresh,
+                context_menu::MenuAction::OpenTerminal,
+                context_menu::MenuAction::OpenExplorer,
+            ]
+        );
+        assert!(m.layout.rect.x >= 0.0 && m.layout.rect.y >= 0.0);
+        assert!(m.layout.rect.x + m.layout.rect.w <= 640.0 && m.layout.rect.y + m.layout.rect.h <= 420.0);
+    }
+
+    #[test]
+    fn copy_path_shortcut_joins_multi_selection_with_crlf() {
+        let mut v = FilesView::fixture();
+        let one = v.dispatch_command(FileCommand::CopyPath);
+        assert!(matches!(one, Outcome::CopyPath(p) if p.ends_with("README.md")));
+        let cargo = v.folder().join("Cargo.toml");
+        v.browser.select_path(&cargo, smooth_core::files::browse::SelectionMode::Add);
+        let many = v.dispatch_command(FileCommand::CopyPath);
+        match many {
+            Outcome::CopyPathText(text) => {
+                let lines: Vec<&str> = text.split("\r\n").collect();
+                assert_eq!(lines.len(), 2);
+                assert!(lines.iter().any(|l| l.ends_with("README.md")));
+                assert!(lines.iter().any(|l| l.ends_with("Cargo.toml")));
+            }
+            other => panic!("expected CopyPathText, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_permanently_opens_cancel_default_modal() {
+        let mut v = FilesView::fixture();
+        v.clipboard_has_files = false;
+        v.menu = None;
+        v.open_menu_at(MenuKind::Item, 200.0, 200.0, 1000.0, 680.0);
+        let idx = v.menu.as_ref().unwrap().entries.iter().position(|e| e.action == context_menu::MenuAction::DeletePermanently).unwrap();
+        assert_eq!(v.activate_menu_index(idx), Outcome::Changed);
+        let confirm = v.confirm_delete.as_ref().expect("permanent delete confirmation");
+        assert!(!confirm.delete_focus, "Cancel must be the default button");
+        assert!(v.menu.is_none());
+    }
+
+    #[test]
+    fn open_acts_on_single_selection_and_folders_navigate() {
+        let mut v = FilesView::fixture();
+        let out = v.dispatch_command(FileCommand::Open);
+        assert!(matches!(out, Outcome::OpenPath(p) if p.ends_with("README.md")));
+        let design = v.folder().join("design");
+        v.browser.select_path(&design, smooth_core::files::browse::SelectionMode::Replace);
+        let nav = v.dispatch_command(FileCommand::Open);
+        assert!(matches!(nav, Outcome::Navigate(p) if p == design));
+        assert_eq!(v.folder(), design);
     }
 
     #[test]
