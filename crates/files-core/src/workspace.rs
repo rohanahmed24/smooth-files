@@ -653,6 +653,8 @@ pub enum WorkspaceCommand {
     PinTab,
     RenameTab,
     ToggleBookmark,
+    OpenSettings,
+    ToggleHiddenFiles,
 }
 
 impl WorkspaceCommand {
@@ -675,6 +677,8 @@ impl WorkspaceCommand {
                 0x5A => Some(Self::Undo),
                 0x59 => Some(Self::Redo),
                 0xDC => Some(Self::ToggleSplit),
+                0xBC => Some(Self::OpenSettings),
+                0x48 => Some(Self::ToggleHiddenFiles),
                 0x31..=0x39 => Some(Self::ActivateTab((vk - 0x30) as usize)),
                 _ => None,
             };
@@ -758,6 +762,8 @@ impl CommandRegistry {
             work(WorkspaceCommand::PinTab, "Pin tab", TabsPanes, "", &["pin", "unpin", "tab"]),
             work(WorkspaceCommand::RenameTab, "Rename tab", TabsPanes, "", &["title", "tab"]),
             work(WorkspaceCommand::ToggleBookmark, "Pin to sidebar", Navigation, "", &["bookmark", "pin", "unpin", "remove", "sidebar", "favorite"]),
+            work(WorkspaceCommand::OpenSettings, "Open settings", View, "Ctrl+,", &["settings", "preferences", "theme", "glass", "config"]),
+            work(WorkspaceCommand::ToggleHiddenFiles, "Toggle hidden files", View, "Ctrl+H", &["hidden", "dotfiles", "show", "visibility"]),
             file(FileCommand::Open, "Open", Navigation, "Enter", &["enter", "item"]),
             file(FileCommand::NavigateBack, "Back", Navigation, "Alt+Left", &["history", "previous"]),
             file(FileCommand::NavigateForward, "Forward", Navigation, "Alt+Right", &["history", "next"]),
@@ -1227,5 +1233,19 @@ mod tests {
         assert_eq!(ws.active_pane().active, 2);
         assert_eq!(ws.active_tab().id, opened);
         assert_eq!(ws.active_path(), Path::new(r"C:\Projects\NewFolder"));
+    }
+
+    #[test]
+    fn settings_and_hidden_files_shortcuts_and_palette_entries_resolve() {
+        let reg = CommandRegistry::new();
+        assert_eq!(reg.shortcut(0xBC, true, false, false), Some(CommandRef::Workspace(WorkspaceCommand::OpenSettings)));
+        assert_eq!(reg.shortcut(0x48, true, false, false), Some(CommandRef::Workspace(WorkspaceCommand::ToggleHiddenFiles)));
+        assert_eq!(reg.shortcut(0xBC, true, true, false), None);
+        assert_eq!(reg.shortcut(0x48, false, false, true), None);
+
+        let settings = reg.search("settings", |s| s.to_string());
+        assert!(settings.iter().any(|m| m.command == CommandRef::Workspace(WorkspaceCommand::OpenSettings)));
+        let hidden = reg.search("hidden", |s| s.to_string());
+        assert!(hidden.iter().any(|m| m.command == CommandRef::Workspace(WorkspaceCommand::ToggleHiddenFiles)));
     }
 }

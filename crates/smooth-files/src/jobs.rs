@@ -107,7 +107,18 @@ fn modified_secs(path: &std::path::Path) -> Option<i64> {
     t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
 }
 
+#[allow(dead_code)]
 pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>, emit: E) {
+    run_transfer_with_prefs(id, request, crate::transfer::TransferPrefs::default(), control, emit);
+}
+
+pub fn run_transfer_with_prefs<E: Fn(Msg) + Send + Sync + 'static>(
+    id: u64,
+    request: crate::transfer::TransferRequest,
+    prefs: crate::transfer::TransferPrefs,
+    control: Arc<smooth_platform::fastcopy::TransferControl>,
+    emit: E,
+) {
     let emit = Arc::new(emit);
     let progress_emit = emit.clone();
     let progress: smooth_platform::fastcopy::ProgressFn = Arc::new(move |p| {
@@ -117,8 +128,9 @@ pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate:
     let conflict_emit = emit.clone();
     let conflict_control = control.clone();
     let mode = request.mode;
-    let done = crate::transfer::dispatch_interactive(
+    let done = crate::transfer::dispatch_interactive_with_prefs(
         request,
+        prefs,
         control,
         Some(progress),
         |conflicts| {
@@ -164,12 +176,18 @@ pub fn history_replay(link: &Link, id: u64, record: crate::history::HistoryRecor
         .map_err(|e| format!("Could not start undo worker: {e}"))
 }
 
-pub fn files_transfer(link: &Link, id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>) -> Result<(), String> {
+pub fn files_transfer_with_prefs(
+    link: &Link,
+    id: u64,
+    request: crate::transfer::TransferRequest,
+    prefs: crate::transfer::TransferPrefs,
+    control: Arc<smooth_platform::fastcopy::TransferControl>,
+) -> Result<(), String> {
     let link = link.clone();
     std::thread::Builder::new()
         .name("files-transfer".into())
         .spawn(move || {
-            run_transfer(id, request, control, move |msg| link.send(msg));
+            run_transfer_with_prefs(id, request, prefs, control, move |msg| link.send(msg));
         })
         .map(|_| ())
         .map_err(|e| format!("Could not start transfer worker: {e}"))

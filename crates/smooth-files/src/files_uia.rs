@@ -95,6 +95,24 @@ fn path_id(path: &Path) -> usize {
 }
 
 fn build_snapshot(view: &FilesView, w: f32, h: f32) -> Snap {
+    if let Some((modal, items)) = view.uia_settings_items(w, h) {
+        let mut nodes = Vec::with_capacity(items.len() + 1);
+        nodes.push(Node { id: LIST_ID, parent: 0, kind: Kind::List, name: smooth_core::i18n::tr("Settings").to_string(), path: PathBuf::from("settings"), r: modal, selected: false, focused: false });
+        for (i, item) in items.into_iter().enumerate() {
+            nodes.push(Node {
+                id: i + 2,
+                parent: LIST_ID,
+                kind: Kind::Row,
+                name: format!("{}: {}", item.label, item.value),
+                path: PathBuf::from(format!("settings/{i}")),
+                r: item.rect,
+                selected: item.focused,
+                focused: item.focused,
+            });
+        }
+        let focus = nodes.iter().find(|n| n.focused).map(|n| n.id).unwrap_or(LIST_ID);
+        return Snap { nodes, focus };
+    }
     let (list, rows) = view.uia_rows(w, h);
     let mut nodes = Vec::with_capacity(rows.len() + 1);
     nodes.push(Node { id: LIST_ID, parent: 0, kind: Kind::List, name: view.folder().to_string_lossy().to_string(), path: view.folder().to_path_buf(), r: list, selected: false, focused: false });
@@ -534,6 +552,19 @@ mod tests {
         let s = build_snapshot(&view, 1000.0, 680.0);
         assert_eq!(s.nodes.iter().filter(|n| n.kind == Kind::Row && n.selected).count(), 2);
         assert_eq!(s.nodes.iter().filter(|n| n.kind == Kind::Row && n.focused).count(), 1);
+    }
+
+    #[test]
+    fn snapshot_exposes_settings_sheet_items_and_focus() {
+        let mut view = FilesView::fixture();
+        view.preview_workspace(crate::files_view::WorkspacePreview::Settings, 1000.0, 680.0);
+        let s = build_snapshot(&view, 1000.0, 680.0);
+        assert_eq!(s.nodes[0].name, smooth_core::i18n::tr("Settings"));
+        let rows: Vec<&Node> = s.nodes.iter().filter(|n| n.kind == Kind::Row).collect();
+        assert_eq!(rows.len(), crate::settings_ui::ROW_COUNT);
+        assert!(rows[0].focused);
+        assert!(rows[0].name.contains(smooth_core::i18n::tr("Theme")));
+        assert_eq!(s.focus, rows[0].id);
     }
 
     #[test]

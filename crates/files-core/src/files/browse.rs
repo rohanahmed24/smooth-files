@@ -32,6 +32,7 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub folder: bool,
+    pub hidden: bool,
     pub size: Option<u64>,
     pub modified: Option<i64>,
 }
@@ -121,6 +122,8 @@ pub struct Browser {
     anchor: Option<usize>,
     selected: Vec<bool>,
     pending_reveal: Option<PathBuf>,
+    show_hidden: bool,
+    revealed_hidden: Option<PathBuf>,
 }
 
 impl Browser {
@@ -140,6 +143,8 @@ impl Browser {
             anchor: None,
             selected: Vec::new(),
             pending_reveal: None,
+            show_hidden: false,
+            revealed_hidden: None,
         }
     }
 
@@ -157,6 +162,20 @@ impl Browser {
     }
     pub fn sort(&self) -> Sort {
         self.sort
+    }
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+    pub fn set_show_hidden(&mut self, show: bool) {
+        if self.show_hidden == show {
+            return;
+        }
+        self.show_hidden = show;
+        if !show {
+            self.revealed_hidden = None;
+        }
+        self.rebuild_visible();
+        self.prune_hidden_selection();
     }
     pub fn cursor(&self) -> Option<&Path> {
         self.cursor.and_then(|i| self.entries.get(i)).map(|e| e.path.as_path())
@@ -176,8 +195,34 @@ impl Browser {
         self.lower_exts = self.entries.iter().map(|e| if e.folder { None } else { e.path.extension().map(|x| x.to_string_lossy().to_lowercase()) }).collect();
     }
 
+    fn is_entry_visible(&self, index: usize) -> bool {
+        let entry = &self.entries[index];
+        let hidden_ok = !entry.hidden || self.show_hidden || self.revealed_hidden.as_deref() == Some(entry.path.as_path());
+        hidden_ok && (self.query_lower.is_empty() || self.lower_names[index].contains(&self.query_lower))
+    }
+
+    fn prune_hidden_selection(&mut self) {
+        let mut is_vis = vec![false; self.entries.len()];
+        for &i in &self.visible {
+            if let Some(slot) = is_vis.get_mut(i) {
+                *slot = true;
+            }
+        }
+        for (i, flag) in self.selected.iter_mut().enumerate() {
+            if *flag && !is_vis.get(i).copied().unwrap_or(false) {
+                *flag = false;
+            }
+        }
+        if self.cursor.is_some_and(|i| !is_vis.get(i).copied().unwrap_or(false)) {
+            self.cursor = None;
+        }
+        if self.anchor.is_some_and(|i| !is_vis.get(i).copied().unwrap_or(false)) {
+            self.anchor = None;
+        }
+    }
+
     fn rebuild_visible(&mut self) {
-        let mut visible: Vec<usize> = (0..self.entries.len()).filter(|&i| self.query_lower.is_empty() || self.lower_names[i].contains(&self.query_lower)).collect();
+        let mut visible: Vec<usize> = (0..self.entries.len()).filter(|&i| self.is_entry_visible(i)).collect();
         let (entries, lower_names, lower_exts, sort) = (&self.entries, &self.lower_names, &self.lower_exts, self.sort);
         visible.sort_unstable_by(|&a, &b| {
             let folders = match (entries[a].folder, entries[b].folder) {
@@ -263,6 +308,9 @@ impl Browser {
         if let Some(reveal) = reveal_path {
             if self.query_lower.is_empty() {
                 if let Some(index) = self.entries.iter().position(|e| e.path == reveal) {
+                    if self.entries[index].hidden && !self.show_hidden {
+                        self.revealed_hidden = Some(self.entries[index].path.clone());
+                    }
                     flags.fill(false);
                     flags[index] = true;
                     self.cursor = Some(index);
@@ -273,6 +321,7 @@ impl Browser {
         }
         self.selected = flags;
         self.rebuild_visible();
+        self.prune_hidden_selection();
     }
 
     pub fn set_query(&mut self, query: &str) {
@@ -501,6 +550,10 @@ impl Browser {
             self.rebuild_visible();
         }
         if let Some(index) = self.entries.iter().position(|e| e.path == path) {
+            if self.entries[index].hidden && !self.show_hidden {
+                self.revealed_hidden = Some(path);
+                self.rebuild_visible();
+            }
             self.select_only(index);
             self.anchor = Some(index);
             self.pending_reveal = None;
@@ -520,6 +573,7 @@ impl Browser {
         self.query.clear();
         self.query_lower.clear();
         self.pending_reveal = None;
+        self.revealed_hidden = None;
     }
 
     pub fn navigate(&mut self, folder: PathBuf) {
@@ -585,15 +639,15 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn file(name: &str, size: Option<u64>, modified: Option<i64>) -> Entry {
-        Entry { name: name.into(), path: PathBuf::from(format!(r"C:\d\{name}")), folder: false, size, modified }
+        Entry { name: name.into(), path: PathBuf::from(format!(r"C:\d\{name}")), folder: false, hidden: false, size, modified }
     }
     #[test]
     fn folders_stay_first_and_name_sort_is_case_insensitive() {
         let mut b = Browser::new(PathBuf::from(r"C:\d"));
         b.set_entries(vec![
-            Entry { name: "zeta".into(), path: r"C:\d\zeta".into(), folder: true, size: None, modified: None },
-            Entry { name: "Alpha".into(), path: r"C:\d\Alpha".into(), folder: true, size: None, modified: None },
-            Entry { name: "b.txt".into(), path: r"C:\d\b.txt".into(), folder: false, size: Some(2), modified: None },
+            Entry { name: "zeta".into(), path: r"C:\d\zeta".into(), folder: true, hidden: false, size: None, modified: None },
+            Entry { name: "Alpha".into(), path: r"C:\d\Alpha".into(), folder: true, hidden: false, size: None, modified: None },
+            Entry { name: "b.txt".into(), path: r"C:\d\b.txt".into(), folder: false, hidden: false, size: Some(2), modified: None },
         ]);
         b.set_sort(Sort { key: SortKey::Name, ascending: true });
         assert_eq!(b.visible_indices(), &[1, 0, 2]);
@@ -644,7 +698,7 @@ mod tests {
         assert_eq!(b.forward(), Some(unicode.clone()));
         let target = PathBuf::from(r"\\server\share\প্রকল্প\নোট.txt");
         b.reveal(target.clone());
-        b.set_entries(vec![Entry { name: "নোট.txt".into(), path: target.clone(), folder: false, size: None, modified: None }]);
+        b.set_entries(vec![Entry { name: "নোট.txt".into(), path: target.clone(), folder: false, hidden: false, size: None, modified: None }]);
         assert_eq!(b.cursor(), Some(target.as_path()));
         assert_eq!(b.selected(), vec![target.clone()]);
         b.navigate(PathBuf::from(r"\\server\share"));
@@ -677,10 +731,10 @@ mod tests {
     fn sort_keys_metadata_missing_last_and_activation() {
         let mut b = Browser::new(PathBuf::from(r"C:\d"));
         b.set_entries(vec![
-            Entry { name: "dir".into(), path: r"C:\d\dir".into(), folder: true, size: None, modified: None },
-            Entry { name: "x.txt".into(), path: r"C:\d\x.txt".into(), folder: false, size: None, modified: None },
-            Entry { name: "big.txt".into(), path: r"C:\d\big.txt".into(), folder: false, size: Some(10), modified: Some(5) },
-            Entry { name: "small.md".into(), path: r"C:\d\small.md".into(), folder: false, size: Some(2), modified: Some(9) },
+            Entry { name: "dir".into(), path: r"C:\d\dir".into(), folder: true, hidden: false, size: None, modified: None },
+            Entry { name: "x.txt".into(), path: r"C:\d\x.txt".into(), folder: false, hidden: false, size: None, modified: None },
+            Entry { name: "big.txt".into(), path: r"C:\d\big.txt".into(), folder: false, hidden: false, size: Some(10), modified: Some(5) },
+            Entry { name: "small.md".into(), path: r"C:\d\small.md".into(), folder: false, hidden: false, size: Some(2), modified: Some(9) },
         ]);
         b.set_sort(Sort { key: SortKey::Size, ascending: true });
         assert_eq!(b.visible_indices(), &[0, 3, 2, 1]);
@@ -876,5 +930,55 @@ mod tests {
         assert_eq!(b.selected_count(), 0);
         assert_eq!(b.cursor(), None);
         assert_eq!(b.anchor, None);
+    }
+
+    #[test]
+    fn hidden_entries_respect_toggle_and_explicit_reveal_stays_safe() {
+        let mut hidden_file = file(".env", Some(12), None);
+        hidden_file.hidden = true;
+        let mut hidden_dir = Entry { name: ".git".into(), path: r"C:\d\.git".into(), folder: true, hidden: true, size: None, modified: None };
+        let normal = file("readme.md", Some(20), None);
+
+        let mut b = Browser::new(PathBuf::from(r"C:\d"));
+        assert!(!b.show_hidden());
+        b.set_entries(vec![normal.clone(), hidden_file.clone(), hidden_dir.clone()]);
+        assert_eq!(b.visible_indices(), &[0]);
+
+        // Turning show_hidden on reveals all hidden entries in normal folder-first sort order.
+        b.set_show_hidden(true);
+        assert!(b.show_hidden());
+        assert_eq!(b.visible_indices().len(), 3);
+        let visible_names: Vec<&str> = b.visible_indices().iter().map(|&i| b.entries()[i].name.as_str()).collect();
+        assert_eq!(visible_names, vec![".git", ".env", "readme.md"]);
+
+        // Selecting a hidden item then hiding hidden files must clear selection/cursor safely.
+        b.click(1, false, false);
+        assert_eq!(b.cursor(), Some(Path::new(r"C:\d\.env")));
+        assert_eq!(b.selected_count(), 1);
+        b.set_show_hidden(false);
+        assert_eq!(b.visible_indices(), &[0]);
+        assert_eq!(b.selected_count(), 0);
+        assert_eq!(b.cursor(), None);
+        assert_eq!(b.cursor_position(), None);
+
+        // Explicit reveal of a hidden file makes only that entry visible and selectable
+        // without mutating the user's show_hidden preference.
+        b.reveal(PathBuf::from(r"C:\d\.env"));
+        assert!(!b.show_hidden());
+        assert_eq!(b.visible_indices().len(), 2);
+        assert_eq!(b.cursor(), Some(Path::new(r"C:\d\.env")));
+        assert!(b.cursor_position().is_some());
+        assert_eq!(b.selected(), vec![PathBuf::from(r"C:\d\.env")]);
+
+        // Pending reveal before entries arrive also reveals safely.
+        let mut c = Browser::new(PathBuf::from(r"C:\d"));
+        hidden_dir.name = ".secret".into();
+        hidden_dir.path = r"C:\d\.secret".into();
+        c.reveal(PathBuf::from(r"C:\d\.secret"));
+        c.set_entries(vec![normal, hidden_file, hidden_dir]);
+        assert!(!c.show_hidden());
+        assert_eq!(c.visible_indices().len(), 2);
+        assert_eq!(c.cursor(), Some(Path::new(r"C:\d\.secret")));
+        assert!(c.cursor_position().is_some());
     }
 }

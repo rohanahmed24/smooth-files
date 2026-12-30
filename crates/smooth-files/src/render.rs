@@ -23,6 +23,7 @@ pub fn run(args: &RenderArgs) -> Result<()> {
     let pw = (w as f32 * scale).round().max(1.0) as u32;
     let ph = (h as f32 * scale).round().max(1.0) as u32;
     let mut view = crate::files_view::FilesView::fixture();
+    view.set_high_contrast(hc);
     if let Some(kind) = args.menu {
         view.preview_menu(kind, w as f32, h as f32);
     }

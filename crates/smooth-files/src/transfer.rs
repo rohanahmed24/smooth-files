@@ -16,6 +16,18 @@ pub struct TransferRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferPrefs {
+    pub verify: VerifyMode,
+    pub threads: Option<usize>,
+}
+
+impl Default for TransferPrefs {
+    fn default() -> Self {
+        Self { verify: VerifyMode::Off, threads: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConflictAnswer {
     pub choice: ConflictChoice,
     pub apply_to_all: bool,
@@ -31,8 +43,17 @@ pub fn dispatch(request: TransferRequest, control: Arc<TransferControl>, progres
 /// Plan and execute through `files-platform::fastcopy`, then route only the
 /// receipt's unresolved/reparse/UAC items through the existing shell worker.
 /// A per-conflict resolver runs during planning, before destination reservation or any mutation.
-pub fn dispatch_interactive<F>(
+#[cfg(test)]
+pub fn dispatch_interactive<F>(request: TransferRequest, control: Arc<TransferControl>, progress: Option<ProgressFn>, on_planned: impl FnOnce(Vec<Conflict>), ask: F) -> Result<TransferReceipt, String>
+where
+    F: FnMut(&Conflict) -> Result<ConflictAnswer, String>,
+{
+    dispatch_interactive_with_prefs(request, TransferPrefs::default(), control, progress, on_planned, ask)
+}
+
+pub fn dispatch_interactive_with_prefs<F>(
     request: TransferRequest,
+    prefs: TransferPrefs,
     control: Arc<TransferControl>,
     progress: Option<ProgressFn>,
     on_planned: impl FnOnce(Vec<Conflict>),
@@ -70,7 +91,7 @@ where
         }
     }
     on_planned(plan.conflicts.clone());
-    let mut receipt = fastcopy::execute(&plan, &TransferOptions { verify: VerifyMode::Off, threads: None, progress, control: control.clone(), ..Default::default() })?;
+    let mut receipt = fastcopy::execute(&plan, &TransferOptions { verify: prefs.verify, threads: prefs.threads, progress, control: control.clone(), ..Default::default() })?;
     if !receipt.shell_fallback.is_empty() {
         let pairs: Vec<(PathBuf, PathBuf)> = if receipt.fallback_pairs.is_empty() {
             receipt.shell_fallback.iter().filter_map(|s| s.file_name().map(|n| (s.clone(), request.destination.join(n)))).collect()

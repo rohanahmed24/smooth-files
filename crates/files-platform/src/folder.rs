@@ -11,9 +11,9 @@ use std::thread::JoinHandle;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_NO_MORE_FILES, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -45,6 +45,7 @@ pub struct Row {
     pub name: String,
     pub path: PathBuf,
     pub folder: bool,
+    pub hidden: bool,
     pub size: Option<u64>,
     pub modified: Option<i64>,
 }
@@ -95,8 +96,9 @@ fn row_from(dir: &Path, data: &WIN32_FIND_DATAW) -> Option<Row> {
         return None;
     }
     let folder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let hidden = (data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0;
     let size = (!folder).then_some(((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64);
-    Some(Row { name, path: dir.join(OsString::from_wide(&data.cFileName[..len])), folder, size, modified: filetime_unix(data.ftLastWriteTime) })
+    Some(Row { name, path: dir.join(OsString::from_wide(&data.cFileName[..len])), folder, hidden, size, modified: filetime_unix(data.ftLastWriteTime) })
 }
 
 /// Enumerate one folder with the wide Win32 API. Paths stay raw `PathBuf`s; only the display name is converted
@@ -532,5 +534,37 @@ mod tests {
         let want: Vec<u16> = r#"/select,"C:\Users\rohan\প্রকল্প & notes, ১""#.encode_utf16().collect();
         assert_eq!(got, want);
         assert!(explorer_select_argument(None).is_empty());
+    }
+
+    #[test]
+    fn list_reports_hidden_attribute_on_files_and_folders() {
+        use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+
+        let dir = temp("hidden");
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let visible = dir.join("visible.txt");
+        let secret_file = dir.join("secret.txt");
+        let secret_dir = dir.join("secret-dir");
+        std::fs::write(&visible, b"ok").unwrap();
+        std::fs::write(&secret_file, b"shh").unwrap();
+        std::fs::create_dir(&secret_dir).unwrap();
+
+        let file_w = wide_z(&secret_file);
+        let dir_w = wide_z(&secret_dir);
+        unsafe {
+            SetFileAttributesW(PCWSTR(file_w.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+            SetFileAttributesW(PCWSTR(dir_w.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+        }
+
+        let rows = list(&dir, &AtomicBool::new(false)).unwrap();
+        let vis_row = rows.iter().find(|r| r.path == visible).unwrap();
+        let sec_file_row = rows.iter().find(|r| r.path == secret_file).unwrap();
+        let sec_dir_row = rows.iter().find(|r| r.path == secret_dir).unwrap();
+        assert!(!vis_row.hidden);
+        assert!(sec_file_row.hidden);
+        assert!(!sec_file_row.folder);
+        assert!(sec_dir_row.hidden);
+        assert!(sec_dir_row.folder);
     }
 }

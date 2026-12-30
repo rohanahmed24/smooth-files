@@ -3,11 +3,13 @@
 use crate::files_view::Outcome;
 use crate::files_window::{FilesEvent as E, FilesWindow, PointerButton};
 use crate::jobs::{Link, Msg};
+use crate::settings_ui::SettingsAction;
 use crate::state::State;
 use crate::transfer::ConflictAnswer;
 use crate::transfer_ui::TransferKind;
 use smooth_compose::gfx::Gfx;
-use smooth_platform::{clipboard, dnd, fastcopy, fileops, shell_menu, util};
+use smooth_core::config::{AppConfig, TransferVerify};
+use smooth_platform::{clipboard, dnd, fastcopy, fileops, shell_menu, startup, util};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -80,6 +82,7 @@ struct PendingHistory {
 pub struct Host {
     gfx: Rc<Gfx>,
     st: State,
+    config: AppConfig,
     link: Link,
     files: Option<FilesWindow>,
     files_cut: Option<(u32, Vec<PathBuf>)>,
@@ -141,8 +144,9 @@ pub fn run_mode(explicit_folder: Option<PathBuf>, fallback_home: PathBuf, backgr
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let config = crate::storage::load_config();
     let bookmarks = crate::storage::load_bookmarks();
-    let (workspace, session_modified) = crate::storage::resolve_startup_workspace(explicit_folder, &fallback_home);
+    let (workspace, session_modified) = crate::storage::resolve_startup_workspace_for_mode(&config.startup, explicit_folder, &fallback_home);
     let initial_folder = workspace.pane(0).map(|p| p.active_path().to_path_buf()).unwrap_or_else(|| workspace.active_path().to_path_buf());
     let ole = dnd::ole_initialize().ok();
     let host_hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Smooth Files host"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)? };
@@ -151,10 +155,11 @@ pub fn run_mode(explicit_folder: Option<PathBuf>, fallback_home: PathBuf, backgr
     let gfx: Rc<Gfx> = Gfx::new()?;
     gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::zero());
     gfx.shared.set_family("Segoe UI Variable Display");
-    let st = State::new();
+    let st = State::with_config(config.clone());
     let mut host = Host {
         gfx,
         st,
+        config,
         link: link.clone(),
         files: None,
         files_cut: None,
@@ -243,6 +248,7 @@ impl Host {
     }
 
     fn apply_restored_state(&self, w: &mut FilesWindow, workspace: smooth_core::workspace::Workspace, bookmarks: smooth_core::bookmarks::BookmarkList, session_modified: bool) {
+        w.view_mut().set_show_hidden(self.config.show_hidden);
         w.view_mut().restore_session(workspace, bookmarks);
         if w.view().is_split() {
             let split = w.view().split_path().to_path_buf();
@@ -850,8 +856,80 @@ impl Host {
             }
             Outcome::Undo => self.history_step(Direction::Undo),
             Outcome::Redo => self.history_step(Direction::Redo),
+            Outcome::OpenSettings => {
+                // Read-only query of live HKCU Run state when opening Settings.
+                let mut cfg = self.config.clone();
+                cfg.win_e_background = startup::is_enabled();
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().open_settings(cfg);
+                }
+            }
+            Outcome::ToggleHiddenFiles => {
+                let next = !self.config.show_hidden;
+                self.config.show_hidden = next;
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().set_show_hidden(next);
+                }
+                let _ = crate::storage::save_config(&self.config);
+            }
+            Outcome::SettingsChanged(action) => self.apply_settings_action(action),
         }
         self.persist_dirty();
+    }
+
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::SetTheme(theme) => {
+                self.config.theme = theme;
+                self.st.apply_config(self.config.clone());
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.resync_appearance(&self.st);
+                }
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetGlass(glass) => {
+                self.config.glass = glass;
+                self.st.apply_config(self.config.clone());
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.resync_appearance(&self.st);
+                }
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetStartup(mode) => {
+                self.config.startup = mode;
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetShowHidden(show) => {
+                self.config.show_hidden = show;
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().set_show_hidden(show);
+                }
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetTransferVerify(verify) => {
+                self.config.transfer_verify = verify;
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetTransferConcurrency(concurrency) => {
+                self.config.transfer_concurrency = concurrency;
+                let _ = crate::storage::save_config(&self.config);
+            }
+            SettingsAction::SetWinEBackground(enabled) => {
+                let applied = std::env::current_exe().ok().is_some_and(|exe| startup::set_enabled(enabled, &exe).is_ok());
+                if applied {
+                    self.config.win_e_background = enabled;
+                    let _ = crate::storage::save_config(&self.config);
+                } else {
+                    let actual = startup::is_enabled();
+                    self.config.win_e_background = actual;
+                    if let Some(w) = self.files.as_mut() {
+                        w.view_mut().sync_settings_win_e(actual);
+                    }
+                    self.show_notice(smooth_core::i18n::tr("That did not work").to_string());
+                }
+            }
+            SettingsAction::None | SettingsAction::Consumed | SettingsAction::Changed | SettingsAction::Close => {}
+        }
     }
 
     fn refresh_clipboard_capability(&mut self) {
@@ -936,7 +1014,14 @@ impl Host {
             w.view_mut().transfer_begin(kind, from_label, to_label, now);
         }
         let request = crate::transfer::TransferRequest { mode, sources, destination };
-        if let Err(err) = crate::jobs::files_transfer(&self.link, id, request, control) {
+        let prefs = crate::transfer::TransferPrefs {
+            verify: match self.config.transfer_verify {
+                TransferVerify::Off => fastcopy::VerifyMode::Off,
+                TransferVerify::Quick => fastcopy::VerifyMode::Quick,
+            },
+            threads: self.config.transfer_concurrency.threads(),
+        };
+        if let Err(err) = crate::jobs::files_transfer_with_prefs(&self.link, id, request, prefs, control) {
             self.transfer_control = None;
             self.transfer_progress = None;
             self.transfer_conflicts.clear();

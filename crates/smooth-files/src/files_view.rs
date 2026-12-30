@@ -1,11 +1,13 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
 use crate::context_menu::{self, MenuAction, MenuContext, MenuEntry, MenuKind, MenuLayout};
+use crate::settings_ui::{SettingsAction, SettingsSheet};
 use crate::transfer_ui::{CardAction, ConflictDecision, ConflictOutcome, TransferUi};
 use crate::ui::g;
 use smooth_compose::painter::Shared;
 use smooth_compose::{Align, Painter, TextStyle};
 use smooth_core::bookmarks::{same_path, BookmarkList};
 use smooth_core::color::{rgb, Color, Palette};
+use smooth_core::config::AppConfig;
 use smooth_core::date::Date;
 use smooth_core::files::browse::{Activation, Browser, Entry, Sort, SortKey, Tracker};
 use smooth_core::files::{rename_selection, validate_name, FileCommand};
@@ -85,6 +87,7 @@ pub enum WorkspacePreview {
     Split,
     Palette,
     Bookmarks,
+    Settings,
     TransferCard,
     ConflictSheet,
     DndDropHighlight,
@@ -170,6 +173,9 @@ pub enum Outcome {
     Undo,
     Redo,
     ShellMenu { paths: Vec<PathBuf>, folder: PathBuf, x: f32, y: f32 },
+    OpenSettings,
+    ToggleHiddenFiles,
+    SettingsChanged(SettingsAction),
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +369,8 @@ pub struct FilesView {
     split_entries: Vec<Entry>,
     split_path: PathBuf,
     transfer: TransferUi,
+    settings: Option<SettingsSheet>,
+    show_hidden: bool,
     swallow_char: bool,
     toast: Option<Toast>,
     drop_highlight: Option<PathBuf>,
@@ -429,6 +437,8 @@ impl FilesView {
             viewport: std::cell::Cell::new((1000.0, 680.0)),
             clipboard_has_files: false,
             transfer: TransferUi::default(),
+            settings: None,
+            show_hidden: false,
             swallow_char: false,
             toast: None,
             drop_highlight: None,
@@ -479,6 +489,7 @@ impl FilesView {
         let active_sort = workspace.active_pane().sort;
         self.browser = Browser::new(active_path.clone());
         self.browser.set_sort(active_sort);
+        self.browser.set_show_hidden(self.show_hidden);
         if !workspace.is_split() {
             self.split_path = active_path;
             self.split_entries.clear();
@@ -488,6 +499,48 @@ impl FilesView {
         self.scroll_top = 0;
         self.session_dirty = false;
         self.bookmarks_dirty = false;
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) {
+        self.show_hidden = show;
+        self.browser.set_show_hidden(show);
+        if let Some(sheet) = self.settings.as_mut() {
+            sheet.config.show_hidden = show;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn open_settings(&mut self, config: AppConfig) {
+        self.settings = Some(SettingsSheet::new(config));
+        self.palette = None;
+        self.menu = None;
+        self.properties = None;
+        self.confirm_delete = None;
+        self.editor = None;
+        self.filter_focus = false;
+        self.location_focus = false;
+        self.location_text.clear();
+    }
+
+    pub fn sync_settings_win_e(&mut self, enabled: bool) {
+        if let Some(sheet) = self.settings.as_mut() {
+            sheet.config.win_e_background = enabled;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    pub fn uia_settings_items(&self, w: f32, h: f32) -> Option<(Rect, Vec<crate::settings_ui::SettingsA11yItem>)> {
+        let sheet = self.settings.as_ref()?;
+        let l = crate::settings_ui::SettingsLayout::new(w, h);
+        Some((l.modal, sheet.accessibility_items(w, h)))
     }
 
     /// Host refreshes this capability before Press/Key instead of waiting for WM_CLIPBOARDUPDATE.
@@ -618,7 +671,7 @@ impl FilesView {
         let folder = PathBuf::from(r"C:\Projects\smooth");
         let mut view = Self::with_places(folder.clone(), synthetic_places());
         view.utc_times = true;
-        let row = |name: &str, is_folder: bool, size: Option<u64>, modified: Option<i64>| Entry { name: name.into(), path: folder.join(name), folder: is_folder, size, modified };
+        let row = |name: &str, is_folder: bool, size: Option<u64>, modified: Option<i64>| Entry { name: name.into(), path: folder.join(name), folder: is_folder, hidden: false, size, modified };
         view.browser.set_entries(vec![
             row("design", true, None, Some(1_767_225_600)),
             row("docs", true, None, Some(1_767_139_200)),
@@ -743,7 +796,7 @@ impl FilesView {
                 }
                 self.workspace.set_active_pane(0);
                 self.split_path = right.clone();
-                let row = |name: &str, folder: bool, size: Option<u64>, modified: i64| Entry { name: name.into(), path: right.join(name), folder, size, modified: Some(modified) };
+                let row = |name: &str, folder: bool, size: Option<u64>, modified: i64| Entry { name: name.into(), path: right.join(name), folder, hidden: false, size, modified: Some(modified) };
                 self.split_entries = vec![
                     row("brand", true, None, 1_767_398_400),
                     row("motion", true, None, 1_767_225_600),
@@ -769,6 +822,15 @@ impl FilesView {
                 self.bookmarks.add(PathBuf::from(r"C:\Projects\design"), None);
                 self.bookmarks.add(PathBuf::from(r"C:\Users\Ada\প্রকল্প নথি"), None);
                 self.bookmarks.add(PathBuf::from(r"C:\Users\Ada\বাংলা ডকুমেন্টস ও নোটস"), None);
+            }
+            WorkspacePreview::Settings => {
+                self.settings = Some(SettingsSheet::preview());
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
             }
             WorkspacePreview::TransferCard => {
                 self.transfer = TransferUi::default();
@@ -939,7 +1001,7 @@ impl FilesView {
     }
 
     pub fn uia_select(&mut self, path: &Path, mode: smooth_core::files::browse::SelectionMode) -> Outcome {
-        if self.transfer.sheet.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
         }
         if self.browser.select_path(path, mode) {
@@ -951,7 +1013,7 @@ impl FilesView {
     }
 
     pub fn uia_focus(&mut self, path: &Path) -> Outcome {
-        if self.transfer.sheet.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
         }
         if self.browser.focus_path(path) {
@@ -963,7 +1025,7 @@ impl FilesView {
     }
 
     pub fn uia_invoke(&mut self, path: &Path) -> Outcome {
-        if self.transfer.sheet.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
         }
         let Some(position) = self.browser.visible_indices().iter().position(|&i| self.browser.entries()[i].path.as_path() == path) else {
@@ -1105,9 +1167,13 @@ impl FilesView {
         (((h - STATUS - (HEADER + TOOLBAR + COLUMN)).max(0.0)) / ROW_H).floor().max(0.0) as usize
     }
 
+    fn settings_button_rect(w: f32) -> Rect {
+        rect((w - 44.0).max(122.0), HEADER + 5.0, 30.0, 30.0)
+    }
+
     fn filter_rect(w: f32) -> Rect {
-        let width = if w < 760.0 { 170.0 } else { 220.0 };
-        rect((w - width - 14.0).max(122.0), HEADER + 5.0, width, 30.0)
+        let width = if w < 760.0 { 160.0 } else { 210.0 };
+        rect((w - width - 52.0).max(122.0), HEADER + 5.0, width, 30.0)
     }
 
     fn filter_clear_rect(w: f32) -> Rect {
@@ -1313,6 +1379,9 @@ impl FilesView {
                 }
             }
             // Filter field: clear button first, then focusing the field.
+            if !right && Self::settings_button_rect(w).contains(x, y) {
+                return Outcome::OpenSettings;
+            }
             if !self.browser.query().is_empty() && Self::filter_clear_rect(w).contains(x, y) {
                 self.clear_filter();
                 return Outcome::Changed;
@@ -1430,6 +1499,19 @@ impl FilesView {
             let outcome = self.transfer.click_conflict(x, y, w, h);
             return self.conflict_outcome(outcome, false);
         }
+        if let Some(sheet) = self.settings.as_mut() {
+            if right {
+                return Outcome::None;
+            }
+            return match sheet.click(x, y, w, h) {
+                SettingsAction::Close => {
+                    self.settings = None;
+                    Outcome::Changed
+                }
+                SettingsAction::None | SettingsAction::Consumed | SettingsAction::Changed => Outcome::Changed,
+                action => Outcome::SettingsChanged(action),
+            };
+        }
         if self.transfer.card.is_some() {
             if right && self.transfer.card_contains(w, h, x, y) {
                 return Outcome::None;
@@ -1519,7 +1601,7 @@ impl FilesView {
     }
 
     pub fn double_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> Outcome {
-        if self.transfer.sheet.is_some() || self.transfer.card_contains(w, h, x, y) {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || self.transfer.card_contains(w, h, x, y) {
             return Outcome::None;
         }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() || self.body() != Body::Rows {
@@ -1965,6 +2047,8 @@ impl FilesView {
                 self.bookmarks_dirty = true;
                 Outcome::Changed
             }
+            WorkspaceCommand::OpenSettings => Outcome::OpenSettings,
+            WorkspaceCommand::ToggleHiddenFiles => Outcome::ToggleHiddenFiles,
         }
     }
 
@@ -2050,7 +2134,7 @@ impl FilesView {
     }
 
     pub fn wheel(&mut self, delta: i32, h: f32) -> Outcome {
-        if self.transfer.sheet.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
         }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
@@ -2261,6 +2345,22 @@ impl FilesView {
         if self.transfer.sheet.is_some() {
             let outcome = self.transfer.key_conflict(vk, shift);
             return self.conflict_outcome(outcome, matches!(vk, 0x0D | 0x20));
+        }
+        if self.settings.is_some() {
+            if ctrl && !shift && !alt && vk == 0xBC {
+                self.settings = None;
+                return Outcome::Changed;
+            }
+            let action = self.settings.as_mut().map(|s| s.key(vk, shift)).unwrap_or(SettingsAction::None);
+            return match action {
+                SettingsAction::Close => {
+                    self.settings = None;
+                    Outcome::Changed
+                }
+                SettingsAction::None => Outcome::None,
+                SettingsAction::Consumed | SettingsAction::Changed => Outcome::Changed,
+                other => Outcome::SettingsChanged(other),
+            };
         }
         if self.palette.is_some() {
             return self.key_palette(vk, ctrl, shift, alt);
@@ -2546,7 +2646,7 @@ impl FilesView {
             self.swallow_char = false;
             return Outcome::None;
         }
-        if self.transfer.sheet.is_some() || c.is_control() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || c.is_control() {
             return Outcome::None;
         }
         if self.palette.is_some() {
@@ -2693,6 +2793,23 @@ impl FilesView {
             text!(query, rect(filter.x + 34.0, filter.y, text_width, filter.h), 12.5, 400, pal.text, Align::Left);
             text!("×", Self::filter_clear_rect(w), 14.0, 500, pal.dim, Align::Center);
         }
+        let gear = Self::settings_button_rect(w);
+        let gear_active = self.settings.is_some();
+        let gear_hot = hovered(gear);
+        if gear_active {
+            p.fill(gear, 6.0, if self.high_contrast { pal.accent } else { pal.accent.alpha(if pal.dark { 0.22 } else { 0.14 }) });
+            p.stroke(gear, 6.0, 1.0, pal.accent);
+        } else if gear_hot {
+            p.fill(gear, 6.0, skin.hover);
+        }
+        let gear_color = if gear_active && self.high_contrast {
+            pal.on_accent
+        } else if gear_active {
+            pal.accent
+        } else {
+            pal.text
+        };
+        p.icon(g::SETTINGS, gear, 14.5, gear_color);
 
         // Sidebar with Quick Access, optional Bookmarks section, and Drives separated by hairlines.
         let side = rect(0.0, HEADER + TOOLBAR, sidebar, (h - HEADER - TOOLBAR - STATUS).max(0.0));
@@ -3027,6 +3144,9 @@ impl FilesView {
             p.fill(rect(tr.x + 12.0, tr.y + tr.h / 2.0 - 3.0, 6.0, 6.0), 3.0, pal.accent);
             text!(&toast.text, rect(tr.x + 26.0, tr.y, (tr.w - 38.0).max(0.0), tr.h), 12.0, 500, pal.text, Align::Left);
         }
+        if let Some(sheet) = &self.settings {
+            crate::settings_ui::paint_settings_sheet(p, sheet, w, h, pal, self.high_contrast);
+        }
         if let Some(sheet) = &self.transfer.sheet {
             crate::transfer_ui::paint_conflict_sheet(p, sheet, w, h, pal, self.high_contrast);
         }
@@ -3242,7 +3362,7 @@ impl FilesView {
 
         let rows_y = col_y + 26.0;
         let available_rows = (((pane.y + pane.h - rows_y - 6.0).max(0.0)) / ROW_H).floor() as usize;
-        let visible: Vec<&Entry> = entries.iter().take(available_rows).collect();
+        let visible: Vec<&Entry> = entries.iter().filter(|e| self.show_hidden || !e.hidden).take(available_rows).collect();
         for (line, entry) in visible.iter().enumerate() {
             let y = rows_y + line as f32 * ROW_H;
             let row = rect(pane.x + 7.0, y + 1.0, (pane.w - 14.0).max(0.0), ROW_H - 2.0);
@@ -3800,7 +3920,7 @@ fn modified_text(modified: Option<i64>, utc: bool) -> String {
 
 /// `Row` and `Entry` are both foreign to this crate, so this is a free function rather than a `From` impl.
 pub fn entry_from_row(row: Row) -> Entry {
-    Entry { name: row.name, path: row.path, folder: row.folder, size: row.size, modified: row.modified }
+    Entry { name: row.name, path: row.path, folder: row.folder, hidden: row.hidden, size: row.size, modified: row.modified }
 }
 
 #[cfg(test)]
@@ -3811,16 +3931,19 @@ mod tests {
 
     #[test]
     fn entry_from_row_preserves_unicode_path_folder_size_and_modified() {
-        let row = Row { name: "প্রকল্প".into(), path: PathBuf::from(r"C:\Users\Ada\প্রকল্প & notes"), folder: true, size: None, modified: Some(1_700_000_000) };
+        let row =
+            Row { name: "প্রকল্প".into(), path: PathBuf::from(r"C:\Users\Ada\প্রকল্প & notes"), folder: true, hidden: false, size: None, modified: Some(1_700_000_000) };
         let entry = entry_from_row(row.clone());
         assert_eq!(entry.name, "প্রকল্প");
         assert_eq!(entry.path, row.path);
         assert!(entry.folder);
+        assert!(!entry.hidden);
         assert_eq!(entry.size, None);
         assert_eq!(entry.modified, Some(1_700_000_000));
-        let file = entry_from_row(Row { name: "নোট.txt".into(), path: PathBuf::from(r"C:\Users\Ada\নোট.txt"), folder: false, size: Some(42), modified: None });
+        let file = entry_from_row(Row { name: "নোট.txt".into(), path: PathBuf::from(r"C:\Users\Ada\নোট.txt"), folder: false, hidden: true, size: Some(42), modified: None });
         assert_eq!(file.path, Path::new(r"C:\Users\Ada\নোট.txt"));
         assert!(!file.folder);
+        assert!(file.hidden);
         assert_eq!(file.size, Some(42));
         assert_eq!(file.modified, None);
     }
@@ -4093,7 +4216,7 @@ mod tests {
         let folder = PathBuf::from(r"C:\Projects");
         let id = v.begin_listing(folder.clone());
         assert_ne!(v.folder(), folder);
-        let row = Row { name: "new.txt".into(), path: folder.join("new.txt"), folder: false, size: Some(1), modified: Some(2) };
+        let row = Row { name: "new.txt".into(), path: folder.join("new.txt"), folder: false, hidden: false, size: Some(1), modified: Some(2) };
         assert!(v.apply_listing(id, folder.clone(), Ok(vec![row.clone()])));
         assert!(!v.loading());
         assert!(v.error().is_none());
@@ -4137,10 +4260,10 @@ mod tests {
         let mut v = FilesView::fixture();
         v.browser = Browser::new(PathBuf::from(r"C:\d"));
         v.browser.set_entries(vec![
-            Entry { name: "dir".into(), path: PathBuf::from(r"C:\d\dir"), folder: true, size: None, modified: None },
-            Entry { name: "a.bin".into(), path: PathBuf::from(r"C:\d\a.bin"), folder: false, size: Some(1024), modified: None },
-            Entry { name: "b.bin".into(), path: PathBuf::from(r"C:\d\b.bin"), folder: false, size: Some(512), modified: None },
-            Entry { name: "sub".into(), path: PathBuf::from(r"C:\d\sub"), folder: true, size: None, modified: None },
+            Entry { name: "dir".into(), path: PathBuf::from(r"C:\d\dir"), folder: true, hidden: false, size: None, modified: None },
+            Entry { name: "a.bin".into(), path: PathBuf::from(r"C:\d\a.bin"), folder: false, hidden: false, size: Some(1024), modified: None },
+            Entry { name: "b.bin".into(), path: PathBuf::from(r"C:\d\b.bin"), folder: false, hidden: false, size: Some(512), modified: None },
+            Entry { name: "sub".into(), path: PathBuf::from(r"C:\d\sub"), folder: true, hidden: false, size: None, modified: None },
         ]);
         assert_eq!(v.status_text(), "4 items");
         v.browser.select_all();
@@ -4156,8 +4279,8 @@ mod tests {
         let mut v = FilesView::fixture();
         v.browser = Browser::new(PathBuf::from(r"C:\d"));
         v.browser.set_entries(vec![
-            Entry { name: "a.bin".into(), path: PathBuf::from(r"C:\d\a.bin"), folder: false, size: Some(1024), modified: None },
-            Entry { name: "mystery.bin".into(), path: PathBuf::from(r"C:\d\mystery.bin"), folder: false, size: None, modified: None },
+            Entry { name: "a.bin".into(), path: PathBuf::from(r"C:\d\a.bin"), folder: false, hidden: false, size: Some(1024), modified: None },
+            Entry { name: "mystery.bin".into(), path: PathBuf::from(r"C:\d\mystery.bin"), folder: false, hidden: false, size: None, modified: None },
         ]);
         v.browser.select_all();
         assert_eq!(v.status_text(), "2 items · 2 selected · ≥1.0 KB");
@@ -4352,7 +4475,7 @@ mod tests {
         assert!(view.split_folder_for_refresh(Some(std::slice::from_ref(&other))).is_some());
         assert!(view.split_folder_for_refresh(Some(&[PathBuf::from(r"C:\Elsewhere")])).is_none());
         assert!(view.split_folder_for_refresh(None).is_some());
-        let row = Row { name: "note.txt".into(), path: other.join("note.txt"), folder: false, size: Some(4), modified: None };
+        let row = Row { name: "note.txt".into(), path: other.join("note.txt"), folder: false, hidden: false, size: Some(4), modified: None };
         assert!(view.apply_split_listing(&other, vec![row]));
         assert_eq!(view.split_entries.len(), 1);
     }
@@ -4442,5 +4565,31 @@ mod tests {
         assert_eq!(view.bookmarks.len(), 1);
         assert!(!view.take_session_dirty());
         assert!(!view.take_bookmarks_dirty());
+    }
+
+    #[test]
+    fn settings_sheet_opens_via_shortcut_and_toolbar_and_toggles_hidden_files() {
+        let mut view = FilesView::fixture();
+        assert!(!view.settings_open());
+        assert_eq!(view.key(0xBC, true, false, false, 10), Outcome::OpenSettings);
+        assert_eq!(view.key(0x48, true, false, false, 10), Outcome::ToggleHiddenFiles);
+
+        view.open_settings(AppConfig::default());
+        assert!(view.settings_open());
+        // Keyboard navigation inside open sheet emits typed SettingsChanged action.
+        assert_eq!(view.key(0x27, false, false, false, 10), Outcome::SettingsChanged(SettingsAction::SetTheme(smooth_core::config::ThemePreference::Dark)));
+        // Escape closes instantaneously.
+        assert_eq!(view.key(0x1B, false, false, false, 10), Outcome::Changed);
+        assert!(!view.settings_open());
+
+        // Show hidden files propagates cleanly through FilesView.
+        assert!(!view.show_hidden());
+        view.set_show_hidden(true);
+        assert!(view.show_hidden());
+        assert!(view.browser().show_hidden());
+
+        // Deterministic preview opens Settings sheet.
+        view.preview_workspace(WorkspacePreview::Settings, 1000.0, 680.0);
+        assert!(view.settings_open());
     }
 }

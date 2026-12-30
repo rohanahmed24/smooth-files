@@ -11,6 +11,7 @@ mod history;
 mod host;
 mod jobs;
 mod render;
+mod settings_ui;
 mod state;
 mod storage;
 mod transfer;

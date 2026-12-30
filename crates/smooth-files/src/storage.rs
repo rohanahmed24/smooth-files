@@ -5,6 +5,7 @@
 //! `target\`.
 
 use smooth_core::bookmarks::BookmarkList;
+use smooth_core::config::{AppConfig, StartupMode};
 use smooth_core::workspace::Workspace;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -15,6 +16,7 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING
 
 pub const SESSION_FILE: &str = "session.txt";
 pub const BOOKMARKS_FILE: &str = "bookmarks.txt";
+pub const CONFIG_FILE: &str = "config.toml";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -83,6 +85,17 @@ pub fn load_bookmarks_from(dir: &Path) -> BookmarkList {
     BookmarkList::from_text(&text).unwrap_or_default()
 }
 
+pub fn save_config_to(dir: &Path, config: &AppConfig) -> io::Result<()> {
+    write_atomic(&dir.join(CONFIG_FILE), &config.to_toml())
+}
+
+pub fn load_config_from(dir: &Path) -> AppConfig {
+    let Ok(text) = fs::read_to_string(dir.join(CONFIG_FILE)) else {
+        return AppConfig::default();
+    };
+    AppConfig::from_toml(&text)
+}
+
 pub fn save_session(workspace: &Workspace) -> io::Result<()> {
     let Some(dir) = data_dir() else {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no data directory"));
@@ -99,6 +112,17 @@ pub fn save_bookmarks(bookmarks: &BookmarkList) -> io::Result<()> {
 
 pub fn load_bookmarks() -> BookmarkList {
     data_dir().map(|dir| load_bookmarks_from(&dir)).unwrap_or_default()
+}
+
+pub fn save_config(config: &AppConfig) -> io::Result<()> {
+    let Some(dir) = data_dir() else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no data directory"));
+    };
+    save_config_to(&dir, config)
+}
+
+pub fn load_config() -> AppConfig {
+    data_dir().map(|dir| load_config_from(&dir)).unwrap_or_default()
 }
 
 /// Restore the startup workspace from `dir`, dropping missing/deleted folders while keeping at
@@ -126,6 +150,7 @@ fn resolve_startup_workspace_with(dir: &Path, explicit_folder: Option<PathBuf>, 
     }
 }
 
+#[allow(dead_code)]
 pub fn resolve_startup_workspace(explicit_folder: Option<PathBuf>, fallback_home: &Path) -> (Workspace, bool) {
     match data_dir() {
         Some(dir) => resolve_startup_workspace_in(&dir, explicit_folder, fallback_home),
@@ -133,6 +158,36 @@ pub fn resolve_startup_workspace(explicit_folder: Option<PathBuf>, fallback_home
             let initial = explicit_folder.unwrap_or_else(|| fallback_home.to_path_buf());
             (Workspace::new(initial), false)
         }
+    }
+}
+
+/// Resolve startup workspace according to the configured `StartupMode`.
+/// Explicit folder arguments always open that folder; when `RestoreSession` is selected,
+/// saved tabs are preserved alongside the explicit folder.
+pub fn resolve_startup_workspace_for_mode_in(dir: &Path, mode: &StartupMode, explicit_folder: Option<PathBuf>, fallback_home: &Path) -> (Workspace, bool) {
+    match mode {
+        StartupMode::RestoreSession => resolve_startup_workspace_in(dir, explicit_folder, fallback_home),
+        StartupMode::Home => {
+            let initial = explicit_folder.unwrap_or_else(|| fallback_home.to_path_buf());
+            (Workspace::new(initial), false)
+        }
+        StartupMode::Custom(custom) => {
+            let initial = explicit_folder.unwrap_or_else(|| if custom.is_dir() { custom.clone() } else { fallback_home.to_path_buf() });
+            (Workspace::new(initial), false)
+        }
+    }
+}
+
+pub fn resolve_startup_workspace_for_mode(mode: &StartupMode, explicit_folder: Option<PathBuf>, fallback_home: &Path) -> (Workspace, bool) {
+    match data_dir() {
+        Some(dir) => resolve_startup_workspace_for_mode_in(&dir, mode, explicit_folder, fallback_home),
+        None => match mode {
+            StartupMode::Custom(custom) if explicit_folder.is_none() && custom.is_dir() => (Workspace::new(custom.clone()), false),
+            _ => {
+                let initial = explicit_folder.unwrap_or_else(|| fallback_home.to_path_buf());
+                (Workspace::new(initial), false)
+            }
+        },
     }
 }
 
@@ -261,5 +316,51 @@ mod tests {
         assert!(modified);
         assert_eq!(reused.pane(0).unwrap().tabs.len(), 1);
         assert_eq!(reused.pane(0).unwrap().active_path(), keep.as_path());
+    }
+
+    #[test]
+    fn config_roundtrip_and_startup_modes_work_inside_target() {
+        use smooth_core::config::{Glass, ThemePreference, TransferConcurrency, TransferVerify};
+
+        let dir = TestDir::new("config");
+        let home = dir.path().join("home");
+        let saved = dir.path().join("saved");
+        let custom = dir.path().join("custom-folder");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&saved).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+
+        // Missing config returns defaults cleanly.
+        assert_eq!(load_config_from(dir.path()), AppConfig::default());
+
+        let cfg = AppConfig {
+            theme: ThemePreference::Light,
+            glass: Glass::Solid,
+            startup: StartupMode::Custom(custom.clone()),
+            show_hidden: true,
+            transfer_verify: TransferVerify::Quick,
+            transfer_concurrency: TransferConcurrency::High,
+            win_e_background: false,
+        };
+        save_config_to(dir.path(), &cfg).expect("save config");
+        assert_eq!(load_config_from(dir.path()), cfg);
+
+        // Save a session and verify StartupMode behavior.
+        let ws = Workspace::new(saved.clone());
+        save_session_to(dir.path(), &ws).unwrap();
+
+        let (restored, _) = resolve_startup_workspace_for_mode_in(dir.path(), &StartupMode::RestoreSession, None, &home);
+        assert_eq!(restored.active_path(), saved.as_path());
+
+        let (at_home, modified) = resolve_startup_workspace_for_mode_in(dir.path(), &StartupMode::Home, None, &home);
+        assert!(!modified);
+        assert_eq!(at_home.active_path(), home.as_path());
+
+        let (at_custom, modified) = resolve_startup_workspace_for_mode_in(dir.path(), &StartupMode::Custom(custom.clone()), None, &home);
+        assert!(!modified);
+        assert_eq!(at_custom.active_path(), custom.as_path());
+
+        let (missing_custom, _) = resolve_startup_workspace_for_mode_in(dir.path(), &StartupMode::Custom(dir.path().join("missing")), None, &home);
+        assert_eq!(missing_custom.active_path(), home.as_path());
     }
 }
