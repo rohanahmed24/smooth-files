@@ -218,8 +218,9 @@ mod tests {
                     }
                 }
                 crate::jobs::Msg::TransferDone { id, result } if *id == 77 => {
-                    let receipt = result.as_ref().expect("worker must succeed");
+                    let (receipt, history) = result.as_ref().expect("worker must succeed");
                     assert_eq!(receipt.created, vec![(src.clone(), dest.join("event.txt"))]);
+                    assert!(history.is_some(), "a clean copy must produce an undo record");
                     done_at = Some(i);
                 }
                 _ => {}
@@ -467,8 +468,9 @@ mod tests {
         write_file(&dest.join("reply.txt"), b"old");
         let control = Arc::new(TransferControl::new());
         let request = TransferRequest { mode: TransferMode::Copy, sources: vec![src.clone()], destination: dest.clone() };
+        type TransferDoneResult = std::result::Result<(fastcopy::TransferReceipt, Option<crate::history::HistoryRecord>), String>;
         let conflict_seen = Arc::new(Mutex::new(false));
-        let done: Arc<Mutex<Option<std::result::Result<fastcopy::TransferReceipt, String>>>> = Arc::new(Mutex::new(None));
+        let done: Arc<Mutex<Option<TransferDoneResult>>> = Arc::new(Mutex::new(None));
         let c_seen = conflict_seen.clone();
         let d_done = done.clone();
         let src_for_event = src.clone();

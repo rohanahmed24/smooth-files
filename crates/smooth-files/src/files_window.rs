@@ -426,6 +426,8 @@ pub struct FilesWindow {
     next_watch: u64,
     pending_edit: Option<PathBuf>,
     busy: bool,
+    split_active: Option<(u64, PathBuf)>,
+    split_next: u64,
 }
 
 /// Pure productivity policy for live host-backdrop glass: uncertain OS query or High Contrast is opaque.
@@ -612,6 +614,40 @@ impl FilesWindow {
     pub fn refresh(&mut self) {
         let folder = self.view.folder().to_path_buf();
         self.request(folder, None);
+    }
+
+    /// Refresh every visible pane touched by a history replay, without blocking the UI thread.
+    pub fn refresh_after_history(&mut self, affected: Option<&[PathBuf]>) {
+        let active = affected.is_none_or(|list| {
+            let folder = self.view.folder();
+            list.iter().any(|p| folder == p || folder.starts_with(p))
+        });
+        if active {
+            self.refresh();
+        }
+        if let Some(folder) = self.view.split_folder_for_refresh(affected) {
+            self.split_next = self.split_next.wrapping_add(1).max(1);
+            let id = self.split_next;
+            self.split_active = Some((id, folder.clone()));
+            jobs::files_split_list(&self.link, self.view.session(), id, folder);
+        }
+    }
+
+    pub fn on_split_listing(&mut self, window: u64, id: u64, folder: PathBuf, result: std::result::Result<Vec<smooth_platform::folder::Row>, smooth_platform::folder::ListError>, h: f32) -> bool {
+        if !self.view.accepts(window) {
+            return false;
+        }
+        if self.split_active.as_ref().is_none_or(|(active_id, active_folder)| *active_id != id || active_folder != &folder) {
+            return false;
+        }
+        self.split_active = None;
+        let rows = result.unwrap_or_default();
+        if self.view.apply_split_listing(&folder, rows) {
+            self.view.clamp_scroll(h);
+            true
+        } else {
+            false
+        }
     }
 
     /// A listing worker finished (success, cancellation or error). Returns true when the message belonged to this
@@ -847,6 +883,8 @@ fn open_impl(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State,
                     next_watch: 0,
                     pending_edit: None,
                     busy: false,
+                    split_active: None,
+                    split_next: 0,
                 };
                 smooth_platform::clipboard::watch(hwnd_isize);
                 jobs::files_places(&win.link, session);

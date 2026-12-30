@@ -34,13 +34,15 @@ impl Link {
 
 pub enum Msg {
     Listing { window: u64, id: u64, folder: PathBuf, result: Result<Vec<folder::Row>, folder::ListError> },
+    SplitListing { window: u64, id: u64, folder: PathBuf, result: Result<Vec<folder::Row>, folder::ListError> },
     Watch { window: u64, folder: PathBuf, watch: u64 },
     Places { window: u64, places: Vec<folder::Place> },
-    Op(fileops::OpDone),
+    Op(fileops::OpDone, Option<crate::history::HistoryRecord>),
+    HistoryDone { id: u64, result: Result<crate::history::ReplayOutcome, smooth_platform::undo::HistoryError> },
     TransferStarted { id: u64, conflicts: Vec<smooth_platform::fastcopy::Conflict> },
     TransferConflict { id: u64, conflict: smooth_platform::fastcopy::Conflict, src_modified: Option<i64>, dst_modified: Option<i64>, reply: Sender<crate::transfer::ConflictAnswer> },
     TransferProgress { id: u64, progress: smooth_platform::fastcopy::TransferProgress },
-    TransferDone { id: u64, result: Result<smooth_platform::fastcopy::TransferReceipt, String> },
+    TransferDone { id: u64, result: Result<(smooth_platform::fastcopy::TransferReceipt, Option<crate::history::HistoryRecord>), String> },
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -48,6 +50,15 @@ pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Ar
     util::thread("files-list", move || {
         let result = folder::list(&folder, &cancel);
         link.send(Msg::Listing { window, id, folder, result });
+    });
+}
+
+pub fn files_split_list(link: &Link, window: u64, id: u64, folder: PathBuf) {
+    let link = link.clone();
+    util::thread("files-split-list", move || {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = folder::list(&folder, &cancel);
+        link.send(Msg::SplitListing { window, id, folder, result });
     });
 }
 
@@ -65,8 +76,20 @@ pub fn files_watch(link: &Link, window: u64, folder: PathBuf, watch: u64, stop: 
 }
 
 pub fn files_op(link: &Link, id: u64, op: fileops::FileOp) -> Result<(), String> {
-    let post = link.post(Msg::Op);
-    fileops::submit(id, op, move |done| post(done))
+    let post = link.post(|(done, history)| Msg::Op(done, history));
+    let op_for_history = op.clone();
+    fileops::submit(id, op, move |done| {
+        let history = match (&done.result, &op_for_history) {
+            (Ok(outcome), fileops::FileOp::Rename { source, .. }) => {
+                outcome.created.as_ref().and_then(|to| crate::history::rename_record(source.clone(), to.clone()).ok()).map(crate::history::HistoryRecord::Rename)
+            }
+            (Ok(outcome), fileops::FileOp::NewFolder { .. }) => {
+                outcome.created.as_ref().and_then(|path| crate::history::new_folder_record(path.clone()).ok()).map(crate::history::HistoryRecord::NewFolder)
+            }
+            _ => None,
+        };
+        post((done, history));
+    })
 }
 
 fn modified_secs(path: &std::path::Path) -> Option<i64> {
@@ -83,6 +106,7 @@ pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate:
     let planned_emit = emit.clone();
     let conflict_emit = emit.clone();
     let conflict_control = control.clone();
+    let mode = request.mode;
     let done = crate::transfer::dispatch_interactive(
         request,
         control,
@@ -108,7 +132,26 @@ pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate:
             }
         },
     );
-    emit(Msg::TransferDone { id, result: done });
+    let result = match done {
+        Ok(receipt) => {
+            let history = crate::history::HistoryRecord::from_receipt(mode, &receipt);
+            Ok((receipt, history))
+        }
+        Err(err) => Err(err),
+    };
+    emit(Msg::TransferDone { id, result });
+}
+
+pub fn history_replay(link: &Link, id: u64, record: crate::history::HistoryRecord, direction: crate::history::Direction) -> Result<(), String> {
+    let link = link.clone();
+    std::thread::Builder::new()
+        .name("smooth-history".into())
+        .spawn(move || {
+            let result = crate::history::replay(record, direction);
+            link.send(Msg::HistoryDone { id, result });
+        })
+        .map(|_| ())
+        .map_err(|e| format!("Could not start undo worker: {e}"))
 }
 
 pub fn files_transfer(link: &Link, id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>) -> Result<(), String> {

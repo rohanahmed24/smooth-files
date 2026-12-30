@@ -11,7 +11,7 @@ use smooth_platform::util::to_local;
 use std::collections::VecDeque;
 
 pub const CARD_W: f32 = 352.0;
-pub const CARD_H: f32 = 204.0;
+pub const CARD_H: f32 = 195.0;
 pub const PILL_W: f32 = 294.0;
 pub const PILL_H: f32 = 42.0;
 pub const CARD_MARGIN: f32 = 18.0;
@@ -416,13 +416,13 @@ impl TransferCard {
     }
 
     pub fn summary_text(&self, now_ms: u64) -> String {
-        let items = plural(self.item_count() as u64, "item", "items");
+        let items = plural_grouped(self.item_count() as u64, "item", "items");
         let secs = self.elapsed_secs(now_ms);
         let mut s = tr(self.kind.summary_key()).replacen("{}", &items, 1);
         s = s.replacen("{}", &format!("{secs:.2} s"), 1);
         if self.skipped_count > 0 {
             s.push_str(" · ");
-            s.push_str(&tr("{} skipped").replace("{}", &self.skipped_count.to_string()));
+            s.push_str(&tr("{} skipped").replace("{}", &grouped_number(self.skipped_count as u64)));
         }
         s
     }
@@ -439,7 +439,7 @@ impl TransferCard {
                         TransferKind::Copy => "Copying {}",
                         TransferKind::Move => "Moving {}",
                     };
-                    tr(key).replace("{}", &plural(total as u64, "item", "items"))
+                    tr(key).replace("{}", &plural_grouped(total as u64, "item", "items"))
                 } else {
                     match self.kind {
                         TransferKind::Copy => tr("Copying").to_string(),
@@ -710,6 +710,54 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Group an integer with thousands separators: 2000 -> 2,000.
+pub fn grouped_number(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Localized plural with a grouped count, preserving the locale's plural selection.
+fn plural_grouped(n: u64, one: &str, many: &str) -> String {
+    let text = plural(n, one, many);
+    let raw = n.to_string();
+    let grouped = grouped_number(n);
+    if grouped == raw {
+        return text;
+    }
+    match text.find(&raw) {
+        Some(pos) => {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push_str(&text[..pos]);
+            out.push_str(&grouped);
+            out.push_str(&text[pos + raw.len()..]);
+            out
+        }
+        None => text,
+    }
+}
+
+fn chevron_points(cx: f32, cy: f32, half_w: f32, half_h: f32, up: bool) -> [(f32, f32); 3] {
+    if up {
+        [(cx - half_w, cy + half_h), (cx, cy - half_h), (cx + half_w, cy + half_h)]
+    } else {
+        [(cx - half_w, cy - half_h), (cx, cy + half_h), (cx + half_w, cy - half_h)]
+    }
+}
+
+fn paint_chevron(p: &Painter, a: Rect, up: bool, col: Color) {
+    let cx = a.x + a.w / 2.0;
+    let cy = a.y + a.h / 2.0;
+    let pts = chevron_points(cx, cy, 4.4, 2.5, up);
+    p.polyline(&pts, 1.6, col);
+}
+
 fn modified_text(modified: Option<i64>, utc: bool) -> String {
     let Some(raw) = modified else { return "—".into() };
     let seconds = if utc { raw } else { to_local(raw) };
@@ -797,7 +845,7 @@ pub fn paint_card(p: &mut Painter, card: &TransferCard, w: f32, h: f32, pal: &Pa
         };
         p.fill(rect(b.x + 14.0, b.y + (b.h - 16.0) / 2.0, 3.0, 16.0), 1.5, accent);
         p.text(&pill_text, rect(b.x + 26.0, b.y, b.w - 62.0, b.h), TextStyle { size: 12.5, weight: 600, align: Align::Left, color: pal.text, wrap: false });
-        p.text("⌄", rect(b.x + b.w - 32.0, b.y, 22.0, b.h), TextStyle { size: 14.0, weight: 600, align: Align::Center, color: pal.dim, wrap: false });
+        paint_chevron(p, rect(b.x + b.w - 32.0, b.y, 22.0, b.h), true, pal.dim);
         p.fill(rect(b.x + 14.0, b.y + b.h - 1.5, b.w - 28.0, 1.5), 0.75, pal.track);
         let fw = if card.phase == TransferPhase::Scanning { 0.0 } else { ((b.w - 28.0) * frac).max(0.0) };
         if fw > 0.0 {
@@ -814,7 +862,7 @@ pub fn paint_card(p: &mut Painter, card: &TransferCard, w: f32, h: f32, pal: &Pa
         rect(x, b.y + 9.0, inner_w - 62.0, 24.0),
         TextStyle { size: 13.5, weight: 600, align: Align::Left, color: if card.phase == TransferPhase::Failed { pal.bad } else { pal.text }, wrap: false },
     );
-    p.text("⌃", rect(l.collapse.x, l.collapse.y, l.collapse.w, l.collapse.h), TextStyle { size: 12.5, weight: 600, align: Align::Center, color: pal.dim, wrap: false });
+    paint_chevron(p, l.collapse, false, pal.dim);
     if card.phase.is_terminal() {
         p.fill(l.dismiss, 7.0, pal.track.alpha(if pal.dark { 0.35 } else { 0.45 }));
         p.text("×", rect(l.dismiss.x, l.dismiss.y - 1.0, l.dismiss.w, l.dismiss.h), TextStyle { size: 14.0, weight: 500, align: Align::Center, color: pal.text, wrap: false });
@@ -1338,5 +1386,24 @@ mod tests {
         assert!(ui.card.is_none() && ui.sheet.is_some());
         assert_eq!(ui.sheet.as_ref().unwrap().focus, 1);
         assert!(ui.sheet.as_ref().unwrap().utc_times);
+    }
+
+    #[test]
+    fn grouped_counts_and_vector_chevron_direction() {
+        assert_eq!(grouped_number(0), "0");
+        assert_eq!(grouped_number(999), "999");
+        assert_eq!(grouped_number(1_000), "1,000");
+        assert_eq!(grouped_number(2_000), "2,000");
+        assert_eq!(grouped_number(1_234_567), "1,234,567");
+        let plural_text = plural_grouped(2000, "item", "items");
+        assert!(plural_text.contains("2,000"), "plural text was {plural_text}");
+        assert!(preview_card().header_text().contains("2,000"));
+        let down = chevron_points(10.0, 10.0, 4.0, 2.0, false);
+        assert!(down[1].1 > down[0].1 && down[1].1 > down[2].1, "expanded chevron must point down");
+        let up = chevron_points(10.0, 10.0, 4.0, 2.0, true);
+        assert!(up[1].1 < up[0].1 && up[1].1 < up[2].1, "collapsed chevron must point up");
+        let card = preview_card();
+        let l = CardLayout::new(1000.0, 680.0, &card);
+        assert!((l.pause.y - (l.bounds.y + 120.0) - 27.0).abs() < 0.01, "telemetry-to-button gap must be 27 dp");
     }
 }

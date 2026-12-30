@@ -7,6 +7,7 @@ mod context_menu;
 mod files_uia;
 mod files_view;
 mod files_window;
+mod history;
 mod host;
 mod jobs;
 mod render;

@@ -151,7 +151,17 @@ pub enum Outcome {
     TransferResume,
     TransferCancel,
     TransferDismiss,
+    Undo,
+    Redo,
 }
+
+#[derive(Clone, Debug)]
+struct Toast {
+    text: String,
+    start_ms: u64,
+}
+
+const TOAST_MS: u64 = 3_200;
 
 struct Request {
     id: u64,
@@ -312,6 +322,7 @@ pub struct FilesView {
     split_path: PathBuf,
     transfer: TransferUi,
     swallow_char: bool,
+    toast: Option<Toast>,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -373,6 +384,7 @@ impl FilesView {
             clipboard_has_files: false,
             transfer: TransferUi::default(),
             swallow_char: false,
+            toast: None,
         }
     }
 
@@ -639,15 +651,33 @@ impl FilesView {
         self.transfer.close_conflict();
     }
 
+    fn tick_toast(&mut self, now_ms: u64) -> bool {
+        if let Some(toast) = &self.toast {
+            if now_ms.saturating_sub(toast.start_ms) >= TOAST_MS {
+                self.toast = None;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn transfer_tick(&mut self, now_ms: u64) -> bool {
-        self.transfer.tick(now_ms)
+        let card = self.transfer.tick(now_ms);
+        let toast = self.tick_toast(now_ms);
+        card || toast
+    }
+
+    pub fn show_toast(&mut self, text: String, now_ms: u64) {
+        self.toast = Some(Toast { text, start_ms: now_ms });
     }
 
     pub fn transfer_timer_needed(&self) -> bool {
-        self.transfer
-            .card
-            .as_ref()
-            .is_some_and(|c| matches!(c.phase, crate::transfer_ui::TransferPhase::Scanning | crate::transfer_ui::TransferPhase::Completed | crate::transfer_ui::TransferPhase::Cancelled))
+        self.toast.is_some()
+            || self
+                .transfer
+                .card
+                .as_ref()
+                .is_some_and(|c| matches!(c.phase, crate::transfer_ui::TransferPhase::Scanning | crate::transfer_ui::TransferPhase::Completed | crate::transfer_ui::TransferPhase::Cancelled))
     }
 
     fn conflict_outcome(&mut self, outcome: ConflictOutcome, swallow_char: bool) -> Outcome {
@@ -811,6 +841,9 @@ impl FilesView {
                     self.browser.reveal(reveal);
                 }
                 self.browser.set_entries(rows.into_iter().map(entry_from_row).collect());
+                if self.workspace.is_split() && self.split_path == folder {
+                    self.split_entries = self.browser.entries().to_vec();
+                }
                 self.error = None;
                 true
             }
@@ -819,6 +852,24 @@ impl FilesView {
                 self.error = Some(tr("Can't open this folder").into());
                 false
             }
+        }
+    }
+
+    /// The right pane only: when it is visible on a different path that this history replay touched.
+    pub fn split_folder_for_refresh(&self, affected: Option<&[PathBuf]>) -> Option<PathBuf> {
+        if !self.workspace.is_split() || self.split_path == *self.browser.folder() {
+            return None;
+        }
+        let hit = affected.is_none_or(|list| list.iter().any(|p| self.split_path == *p || self.split_path.starts_with(p)));
+        hit.then(|| self.split_path.clone())
+    }
+
+    pub fn apply_split_listing(&mut self, folder: &Path, rows: Vec<Row>) -> bool {
+        if self.workspace.is_split() && self.split_path == folder {
+            self.split_entries = rows.into_iter().map(entry_from_row).collect();
+            true
+        } else {
+            false
         }
     }
 
@@ -1478,7 +1529,8 @@ impl FilesView {
                 }
                 Outcome::Changed
             }
-            WorkspaceCommand::Undo | WorkspaceCommand::Redo => Outcome::None,
+            WorkspaceCommand::Undo => Outcome::Undo,
+            WorkspaceCommand::Redo => Outcome::Redo,
             WorkspaceCommand::PinTab => {
                 let index = self.workspace.active_pane().active;
                 if self.workspace.toggle_pin(index) {
@@ -1949,6 +2001,9 @@ impl FilesView {
             return Outcome::Changed;
         }
         if let Some(command) = WorkspaceCommand::shortcut(vk, ctrl, shift, alt) {
+            if self.filter_focus && matches!(command, WorkspaceCommand::Undo | WorkspaceCommand::Redo) {
+                return Outcome::None;
+            }
             return self.dispatch_workspace_command(command);
         }
         if ctrl && !shift && !alt && vk == 0x4C {
@@ -2485,6 +2540,19 @@ impl FilesView {
         }
         if let Some(card) = &self.transfer.card {
             crate::transfer_ui::paint_card(p, card, w, h, pal, self.high_contrast, self.transfer.now_ms);
+        }
+        if let Some(toast) = &self.toast {
+            let max_w = (w - 36.0).max(160.0);
+            let upper = max_w.min(460.0);
+            let lower = 170.0_f32.min(upper);
+            let tw = (p.measure(toast.text.as_str(), 12.0, 500) + 40.0).clamp(lower, upper);
+            let tr = rect(18.0, (h - STATUS - 48.0).max(0.0), tw, 36.0);
+            let (fill, border) = if self.high_contrast { (pal.solid, pal.line) } else { (glass_surface(pal, true), pal.rim.1.mix(pal.line, 0.5)) };
+            p.fill(rect(tr.x, tr.y + 3.0, tr.w, tr.h), 10.0, black_alpha(if pal.dark { 0.24 } else { 0.10 }));
+            p.fill(tr, 10.0, fill);
+            p.stroke(tr, 10.0, 1.0, border);
+            p.fill(rect(tr.x + 12.0, tr.y + tr.h / 2.0 - 3.0, 6.0, 6.0), 3.0, pal.accent);
+            text!(&toast.text, rect(tr.x + 26.0, tr.y, (tr.w - 38.0).max(0.0), tr.h), 12.0, 500, pal.text, Align::Left);
         }
         if let Some(sheet) = &self.transfer.sheet {
             crate::transfer_ui::paint_conflict_sheet(p, sheet, w, h, pal, self.high_contrast);
@@ -3722,5 +3790,71 @@ mod tests {
         assert!(v.confirm_delete.is_some());
         assert!(v.focus_lost());
         assert!(v.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn undo_redo_shortcuts_palette_and_text_precedence() {
+        let mut view = FilesView::fixture();
+        assert!(matches!(view.key(0x5A, true, false, false, 20), Outcome::Undo));
+        assert!(matches!(view.key(0x59, true, false, false, 20), Outcome::Redo));
+
+        view.filter_focus = true;
+        assert!(matches!(view.key(0x5A, true, false, false, 20), Outcome::None));
+        view.filter_focus = false;
+        view.location_focus = true;
+        assert!(matches!(view.key(0x5A, true, false, false, 20), Outcome::None));
+        view.location_focus = false;
+
+        let rename_path = view.browser.folder().join("README.md");
+        view.begin_rename_path(&rename_path);
+        assert!(view.editor.is_some());
+        assert!(matches!(view.key(0x5A, true, false, false, 20), Outcome::None));
+        view.editor = None;
+
+        view.open_palette();
+        view.refresh_palette();
+        assert!(matches!(view.key(0x5A, true, false, false, 20), Outcome::None), "palette query must keep Ctrl+Z");
+        assert!(view.palette.is_some());
+        let command = CommandRef::Workspace(WorkspaceCommand::Undo);
+        let index = view.palette.as_ref().unwrap().matches.iter().position(|m| m.command == command).expect("Undo palette entry");
+        view.palette.as_mut().unwrap().focus = index;
+        assert!(matches!(view.key(0x0D, false, false, false, 20), Outcome::Undo));
+        assert!(view.palette.is_none());
+
+        view.open_palette();
+        view.refresh_palette();
+        let command = CommandRef::Workspace(WorkspaceCommand::Redo);
+        let index = view.palette.as_ref().unwrap().matches.iter().position(|m| m.command == command).expect("Redo palette entry");
+        view.palette.as_mut().unwrap().focus = index;
+        assert!(matches!(view.key(0x0D, false, false, false, 20), Outcome::Redo));
+    }
+
+    #[test]
+    fn toast_has_its_own_timer_without_transfer_card() {
+        let mut view = FilesView::fixture();
+        assert!(!view.transfer_timer_needed());
+        view.show_toast("Undone: Copy".into(), 1_000);
+        assert!(view.transfer_timer_needed());
+        assert!(!view.transfer_tick(2_000));
+        assert!(view.transfer_timer_needed());
+        assert!(view.transfer_tick(1_000 + TOAST_MS));
+        assert!(!view.transfer_timer_needed());
+    }
+
+    #[test]
+    fn split_refresh_targets_only_a_different_affected_pane() {
+        let mut view = FilesView::fixture();
+        let current = view.browser.folder().to_path_buf();
+        assert!(view.split_folder_for_refresh(Some(std::slice::from_ref(&current))).is_none());
+        view.workspace.toggle_split();
+        assert!(view.split_folder_for_refresh(Some(std::slice::from_ref(&current))).is_none());
+        let other = PathBuf::from(r"C:\Projects\other");
+        view.split_path = other.clone();
+        assert!(view.split_folder_for_refresh(Some(std::slice::from_ref(&other))).is_some());
+        assert!(view.split_folder_for_refresh(Some(&[PathBuf::from(r"C:\Elsewhere")])).is_none());
+        assert!(view.split_folder_for_refresh(None).is_some());
+        let row = Row { name: "note.txt".into(), path: other.join("note.txt"), folder: false, size: Some(4), modified: None };
+        assert!(view.apply_split_listing(&other, vec![row]));
+        assert_eq!(view.split_entries.len(), 1);
     }
 }

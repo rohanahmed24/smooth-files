@@ -914,17 +914,43 @@ impl UndoStack {
         self.cursor = self.entries.len();
         id
     }
-    pub fn undo(&mut self) -> Option<UndoEntry> {
+    /// Look at the next undo entry without moving the cursor.
+    pub fn peek_undo(&self) -> Option<&UndoEntry> {
+        if self.cursor == 0 {
+            None
+        } else {
+            self.entries.get(self.cursor - 1)
+        }
+    }
+    /// Look at the next redo entry without moving the cursor.
+    pub fn peek_redo(&self) -> Option<&UndoEntry> {
+        self.entries.get(self.cursor)
+    }
+    /// Commit the pending undo after its filesystem replay succeeded.
+    pub fn commit_undo(&mut self) -> Option<UndoEntry> {
         if self.cursor == 0 {
             return None;
         }
         self.cursor -= 1;
         Some(self.entries[self.cursor].clone())
     }
-    pub fn redo(&mut self) -> Option<UndoEntry> {
+    /// Commit the pending redo after its filesystem replay succeeded.
+    pub fn commit_redo(&mut self) -> Option<UndoEntry> {
         let entry = self.entries.get(self.cursor)?.clone();
         self.cursor += 1;
         Some(entry)
+    }
+    pub fn undo(&mut self) -> Option<UndoEntry> {
+        self.commit_undo()
+    }
+    pub fn redo(&mut self) -> Option<UndoEntry> {
+        self.commit_redo()
+    }
+    /// Drop the redo branch after a new successful mutation that is not itself undoable.
+    pub fn invalidate_redo(&mut self) -> usize {
+        let removed = self.entries.len().saturating_sub(self.cursor);
+        self.entries.truncate(self.cursor);
+        removed
     }
 }
 

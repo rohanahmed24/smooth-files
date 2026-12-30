@@ -20,6 +20,14 @@ use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CON
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::history::{Direction, HistoryRecord, HistoryStore};
+
+struct PendingHistory {
+    id: u64,
+    entry_id: u64,
+    direction: Direction,
+}
+
 pub struct Host {
     gfx: Rc<Gfx>,
     st: State,
@@ -42,6 +50,10 @@ pub struct Host {
     transfer_control: Option<Arc<fastcopy::TransferControl>>,
     transfer_pending: Option<Sender<ConflictAnswer>>,
     transfer_timer: bool,
+    history: HistoryStore,
+    history_window: u64,
+    history_seq: u64,
+    history_pending: Option<PendingHistory>,
     files_hidden: bool,
     clock: Instant,
     quitting: bool,
@@ -94,6 +106,10 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         transfer_control: None,
         transfer_pending: None,
         transfer_timer: false,
+        history: HistoryStore::new(),
+        history_window: 0,
+        history_seq: 0,
+        history_pending: None,
         files_hidden: false,
         clock: Instant::now(),
         quitting: false,
@@ -137,12 +153,18 @@ impl Host {
     fn open(&mut self, folder: PathBuf) -> Result<()> {
         let w = crate::files_window::open(folder, None, self.gfx.clone(), &self.st, self.link.clone())?;
         self.files = Some(w);
+        self.history = HistoryStore::new();
+        self.history_window = 0;
+        self.history_pending = None;
         Ok(())
     }
 
     fn open_hidden(&mut self, folder: PathBuf) -> Result<()> {
         let w = crate::files_window::open_hidden(folder, self.gfx.clone(), &self.st, self.link.clone())?;
         self.files = Some(w);
+        self.history = HistoryStore::new();
+        self.history_window = 0;
+        self.history_pending = None;
         Ok(())
     }
 
@@ -245,6 +267,13 @@ impl Host {
                         let _ = w.repaint(&self.st);
                     }
                 }
+                Msg::SplitListing { window, id, folder, result } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    let h = w.logical_size().1;
+                    if w.on_split_listing(window, id, folder, result, h) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
                 Msg::Watch { window, folder, watch } => {
                     let Some(w) = self.files.as_mut() else { continue };
                     let h = w.logical_size().1;
@@ -258,7 +287,8 @@ impl Host {
                         let _ = w.repaint(&self.st);
                     }
                 }
-                Msg::Op(done) => self.files_op_done(done),
+                Msg::Op(done, history) => self.files_op_done(done, history),
+                Msg::HistoryDone { id, result } => self.history_done(id, result),
                 Msg::TransferStarted { id, conflicts } => self.transfer_started(id, conflicts),
                 Msg::TransferProgress { id, progress } => self.transfer_progress(id, progress),
                 Msg::TransferDone { id, result } => self.transfer_done(id, result),
@@ -580,6 +610,8 @@ impl Host {
             Outcome::TransferDismiss => {
                 self.sync_transfer_timer();
             }
+            Outcome::Undo => self.history_step(Direction::Undo),
+            Outcome::Redo => self.history_step(Direction::Redo),
         }
     }
 
@@ -726,24 +758,42 @@ impl Host {
         self.sync_transfer_timer();
     }
 
-    fn transfer_done(&mut self, id: u64, result: std::result::Result<fastcopy::TransferReceipt, String>) {
+    fn transfer_done(&mut self, id: u64, result: std::result::Result<(fastcopy::TransferReceipt, Option<HistoryRecord>), String>) {
         if id != self.transfer_id {
             return;
         }
         self.transfer_pending = None;
         let now = self.now_ms();
-        let Some(w) = self.files.as_mut() else { return };
-        if !w.busy() || id != self.files_op_seq || w.session() != self.files_op_window {
-            w.view_mut().transfer_clear();
-            let _ = w.repaint(&self.st);
-            let _ = now;
+        let Some(session) = self.files.as_ref().map(|w| w.session()) else { return };
+        let valid = self.files.as_ref().is_some_and(|w| w.busy() && id == self.files_op_seq && w.session() == self.files_op_window);
+        if !valid {
+            if let Some(w) = self.files.as_mut() {
+                w.view_mut().transfer_clear();
+                let _ = w.repaint(&self.st);
+            }
             return;
         }
+        if self.history_window != session {
+            self.history = HistoryStore::new();
+            self.history_window = session;
+            self.history_pending = None;
+        }
+        let (receipt_result, history) = match result {
+            Ok((receipt, history)) => (Ok(receipt), history),
+            Err(err) => (Err(err), None),
+        };
+        let successful = receipt_result.is_ok();
+        if let Some(record) = history {
+            self.history.record(record);
+        } else if successful {
+            self.history.invalidate_redo();
+        }
+        let Some(w) = self.files.as_mut() else { return };
         w.set_busy(false);
         w.view_mut().transfer_close_conflict();
-        match result {
+        match receipt_result {
             Ok(receipt) => {
-                let fully_moved = receipt.skipped.is_empty();
+                let fully_moved = !receipt.cancelled && receipt.skipped.is_empty();
                 w.view_mut().transfer_finish_ok(&receipt, now);
                 self.transfer_receipt = Some(receipt);
                 self.transfer_error = None;
@@ -781,12 +831,145 @@ impl Host {
         self.sync_transfer_timer();
     }
 
-    fn files_op_done(&mut self, done: fileops::OpDone) {
-        use fileops::OpKind;
-        let Some(w) = self.files.as_mut() else { return };
-        if !w.busy() || done.id != self.files_op_seq || w.session() != self.files_op_window {
+    fn show_notice(&mut self, text: String) {
+        let now = self.now_ms();
+        if let Some(w) = self.files.as_mut() {
+            w.view_mut().show_toast(text, now);
+            let _ = w.repaint(&self.st);
+        }
+        self.sync_transfer_timer();
+    }
+
+    fn history_step(&mut self, direction: Direction) {
+        let Some((session, busy)) = self.files.as_ref().map(|w| (w.session(), w.busy())) else { return };
+        if busy {
+            self.show_notice(smooth_core::i18n::tr("Another file operation is still running").to_string());
             return;
         }
+        if self.history_window != session {
+            self.history = HistoryStore::new();
+            self.history_window = session;
+            self.history_pending = None;
+        }
+        let available = match direction {
+            Direction::Undo => self.history.can_undo(),
+            Direction::Redo => self.history.can_redo(),
+        };
+        let candidate = if available {
+            match direction {
+                Direction::Undo => self.history.peek_undo(),
+                Direction::Redo => self.history.peek_redo(),
+            }
+        } else {
+            None
+        };
+        let Some((entry_id, _label, record)) = candidate else {
+            let text = match direction {
+                Direction::Undo => smooth_core::i18n::tr("Nothing to undo"),
+                Direction::Redo => smooth_core::i18n::tr("Nothing to redo"),
+            };
+            self.show_notice(text.to_string());
+            return;
+        };
+        let id = self.files_op_seq.wrapping_add(1).max(1);
+        self.files_op_seq = id;
+        self.history_seq = id;
+        self.files_op_window = session;
+        if let Some(w) = self.files.as_mut() {
+            w.set_busy(true);
+            w.view_mut().set_op_error(None);
+        }
+        if let Err(_err) = crate::jobs::history_replay(&self.link, id, record, direction) {
+            if let Some(w) = self.files.as_mut() {
+                w.set_busy(false);
+            }
+            self.history_pending = None;
+            self.show_notice(smooth_core::i18n::tr("The file operation failed").to_string());
+            return;
+        }
+        self.history_pending = Some(PendingHistory { id, entry_id, direction });
+        if let Some(w) = self.files.as_mut() {
+            let _ = w.repaint(&self.st);
+        }
+    }
+
+    fn history_done(&mut self, id: u64, result: std::result::Result<crate::history::ReplayOutcome, smooth_platform::undo::HistoryError>) {
+        if id != self.history_seq {
+            return;
+        }
+        let Some(pending) = self.history_pending.take() else { return };
+        if pending.id != id {
+            return;
+        }
+        let Some(session) = self.files.as_ref().map(|w| w.session()) else { return };
+        if session != self.files_op_window {
+            return;
+        }
+        let now = self.now_ms();
+        let (text, affected) = match result {
+            Ok(outcome) => {
+                let crate::history::ReplayOutcome { record, affected } = outcome;
+                let committed = match pending.direction {
+                    Direction::Undo => self.history.commit_undo(pending.entry_id, record),
+                    Direction::Redo => self.history.commit_redo(pending.entry_id, record),
+                };
+                match committed {
+                    Some(label) => {
+                        let text = match pending.direction {
+                            Direction::Undo => smooth_core::i18n::tr("Undone: {}").replace("{}", smooth_core::i18n::tr(label)),
+                            Direction::Redo => smooth_core::i18n::tr("Redone: {}").replace("{}", smooth_core::i18n::tr(label)),
+                        };
+                        (text, Some(affected))
+                    }
+                    None => {
+                        let reason = smooth_core::i18n::tr("The file operation failed");
+                        let text = match pending.direction {
+                            Direction::Undo => smooth_core::i18n::tr("Undo failed: {}").replace("{}", reason),
+                            Direction::Redo => smooth_core::i18n::tr("Redo failed: {}").replace("{}", reason),
+                        };
+                        (text, Some(affected))
+                    }
+                }
+            }
+            Err(err) => {
+                let reason = smooth_core::i18n::tr(err.message_key());
+                let text = match pending.direction {
+                    Direction::Undo => smooth_core::i18n::tr("Undo failed: {}").replace("{}", reason),
+                    Direction::Redo => smooth_core::i18n::tr("Redo failed: {}").replace("{}", reason),
+                };
+                (text, None)
+            }
+        };
+        if let Some(w) = self.files.as_mut() {
+            w.set_busy(false);
+            w.view_mut().set_op_error(None);
+            w.view_mut().show_toast(text, now);
+            w.refresh_after_history(affected.as_deref());
+            let _ = w.repaint(&self.st);
+        }
+        self.sync_transfer_timer();
+    }
+
+    fn files_op_done(&mut self, done: fileops::OpDone, history: Option<HistoryRecord>) {
+        use fileops::OpKind;
+        let valid = self.files.as_ref().is_some_and(|w| w.busy() && done.id == self.files_op_seq && w.session() == self.files_op_window);
+        if !valid {
+            return;
+        }
+        let Some(session) = self.files.as_ref().map(|w| w.session()) else { return };
+        if self.history_window != session {
+            self.history = HistoryStore::new();
+            self.history_window = session;
+            self.history_pending = None;
+        }
+        if done.result.is_ok() {
+            if let Some(record) = history {
+                self.history.record(record);
+            } else {
+                self.history.invalidate_redo();
+            }
+        }
+        let Some(w) = self.files.as_mut() else { return };
         w.set_busy(false);
         match done.result {
             Ok(outcome) => {

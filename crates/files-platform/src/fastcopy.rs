@@ -114,6 +114,12 @@ pub struct TransferReceipt {
     pub fallback_pairs: Vec<(PathBuf, PathBuf)>,
     pub skipped: Vec<PathBuf>,
     pub cancelled: bool,
+    /// Top-level source -> actual destination roots resolved by the planner.
+    pub roots: Vec<(PathBuf, PathBuf)>,
+    /// Pre-existing destinations chosen for replacement (never undo-deletable).
+    pub replaced: Vec<PathBuf>,
+    /// Directories this execution actually created (not pre-existing merge dirs).
+    pub created_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +147,10 @@ pub struct TransferPlan {
     pub shell_fallback: Vec<PathBuf>,
     pub fallback_pairs: Vec<(PathBuf, PathBuf)>,
     pub skipped: Vec<PathBuf>,
+    pub roots: Vec<(PathBuf, PathBuf)>,
+    pub replaced: Vec<PathBuf>,
+    /// True for undo/redo exact-pair plans: a pre-existing directory is a conflict, never merged.
+    pub strict_exact: bool,
 }
 
 pub struct TransferOptions {
@@ -167,6 +177,25 @@ use std::os::windows::fs::MetadataExt;
 
 fn is_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+fn reparse_ancestor(path: &Path) -> bool {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if is_reparse(&meta) {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+        cur = p.parent();
+    }
+    false
 }
 
 fn volume_root(path: &Path) -> Option<Vec<u16>> {
@@ -335,6 +364,9 @@ where
         shell_fallback: Vec::new(),
         fallback_pairs: Vec::new(),
         skipped: Vec::new(),
+        roots: Vec::new(),
+        replaced: Vec::new(),
+        strict_exact: false,
     };
     let mut reserved = HashSet::new();
     let mut seen_sources = HashSet::new();
@@ -349,7 +381,7 @@ where
             return Err("A folder cannot be copied or moved into itself".into());
         }
         let same_vol = mode == TransferMode::Move && same_volume(source, destination);
-        add_source(&mut p, source, destination, mode, &mut reserved, same_vol, &mut resolve)?;
+        add_source(&mut p, source, destination, mode, &mut reserved, same_vol, true, &mut resolve)?;
     }
     // Large files first; small files are interleaved across destination parents.
     let mut large = Vec::new();
@@ -383,7 +415,8 @@ where
     Ok(p)
 }
 
-fn add_source<F>(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, reserved: &mut HashSet<PathBuf>, same_vol: bool, resolve: &mut F) -> Result<(), String>
+#[allow(clippy::too_many_arguments)]
+fn add_source<F>(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, reserved: &mut HashSet<PathBuf>, same_vol: bool, root: bool, resolve: &mut F) -> Result<(), String>
 where
     F: FnMut(&Conflict) -> Result<ConflictChoice, String>,
 {
@@ -421,11 +454,17 @@ where
                     }
                     free
                 }
-                ConflictChoice::Replace => original_dst.clone(),
+                ConflictChoice::Replace => {
+                    p.replaced.push(original_dst.clone());
+                    original_dst.clone()
+                }
             }
         } else {
             original_dst.clone()
         };
+        if root {
+            p.roots.push((src.to_path_buf(), target.clone()));
+        }
         p.shell_fallback.push(src.to_path_buf());
         p.fallback_pairs.push((src.to_path_buf(), target));
         return Ok(());
@@ -447,8 +486,14 @@ where
                     }
                     free
                 }
-                ConflictChoice::Replace => original_dst.clone(),
+                ConflictChoice::Replace => {
+                    p.replaced.push(original_dst.clone());
+                    original_dst.clone()
+                }
             };
+            if root {
+                p.roots.push((src.to_path_buf(), target.clone()));
+            }
             p.shell_fallback.push(src.to_path_buf());
             p.fallback_pairs.push((src.to_path_buf(), target));
             return Ok(());
@@ -470,6 +515,10 @@ where
             }
             ConflictChoice::Replace => {
                 if meta.is_dir() != dst_meta.is_dir() {
+                    p.replaced.push(original_dst.clone());
+                    if root {
+                        p.roots.push((src.to_path_buf(), original_dst.clone()));
+                    }
                     p.shell_fallback.push(src.to_path_buf());
                     p.fallback_pairs.push((src.to_path_buf(), original_dst));
                     return Ok(());
@@ -482,6 +531,12 @@ where
     };
     if !reserved.insert(dst.clone()) {
         return Err("Two selected items map to the same destination".into());
+    }
+    if replace {
+        p.replaced.push(original_dst.clone());
+    }
+    if root {
+        p.roots.push((src.to_path_buf(), dst.clone()));
     }
     if meta.is_dir() {
         let dst_exists = dst.exists();
@@ -499,12 +554,114 @@ where
         }
         entries.sort();
         for entry in entries {
-            add_source(p, &entry, &dst, mode, reserved, same_vol, resolve)?;
+            add_source(p, &entry, &dst, mode, reserved, same_vol, false, resolve)?;
         }
     } else {
         let sv = mode == TransferMode::Move && same_vol;
         let op = if sv { JobOp::Copy { move_source: true, replace, same_volume: true } } else { JobOp::Copy { move_source: mode == TransferMode::Move, replace, same_volume: false } };
         p.jobs.push(Job { src: src.to_path_buf(), dst, size: meta.len(), op });
+    }
+    Ok(())
+}
+
+/// Build a strict exact-pair plan for history replay: no overwrite, no conflict prompts,
+/// no automatic renaming, and no shell fallback. Every `(src, dst)` is copied/moved verbatim.
+pub fn plan_exact_pairs(pairs: &[(PathBuf, PathBuf)], mode: TransferMode) -> Result<TransferPlan, String> {
+    if pairs.is_empty() {
+        return Err("Nothing to transfer".into());
+    }
+    let mut p = TransferPlan {
+        mode,
+        destination: pairs[0].1.parent().unwrap_or(Path::new("")).to_path_buf(),
+        conflicts: Vec::new(),
+        jobs: Vec::new(),
+        mkdirs: Vec::new(),
+        prune_dirs: Vec::new(),
+        shell_fallback: Vec::new(),
+        fallback_pairs: Vec::new(),
+        skipped: Vec::new(),
+        roots: Vec::new(),
+        replaced: Vec::new(),
+        strict_exact: true,
+    };
+    let mut reserved = HashSet::new();
+    for (src, dst) in pairs {
+        if !src.is_absolute() || !dst.is_absolute() {
+            return Err("Only full paths can be changed".into());
+        }
+        if reparse_ancestor(src) || reparse_ancestor(dst) {
+            return Err("Reparse points are not supported by undo".into());
+        }
+        if !reserved.insert(dst.clone()) {
+            return Err("Two items map to the same destination".into());
+        }
+        let src_meta = match std::fs::symlink_metadata(src) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("The item is missing".into()),
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", src.display())),
+        };
+        if is_reparse(&src_meta) {
+            return Err("Reparse points are not supported by undo".into());
+        }
+        if src == dst || dst.starts_with(src) || src.starts_with(dst) {
+            return Err("A folder cannot be reused inside itself".into());
+        }
+        let parent = dst.parent().ok_or_else(|| "The item has no parent folder".to_string())?;
+        let pmeta = match std::fs::symlink_metadata(parent) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("The destination folder is not available".into()),
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", parent.display())),
+        };
+        if !pmeta.is_dir() || is_reparse(&pmeta) {
+            return Err("The destination folder is not available".into());
+        }
+        match std::fs::symlink_metadata(dst) {
+            Ok(_) => return Err("The destination already exists".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", dst.display())),
+        }
+        let same_vol = mode == TransferMode::Move && same_volume(src, dst);
+        p.roots.push((src.clone(), dst.clone()));
+        add_exact(&mut p, src, dst, mode, same_vol)?;
+    }
+    p.jobs.sort_by_key(|j| std::cmp::Reverse(j.size));
+    p.mkdirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    p.mkdirs.dedup();
+    Ok(p)
+}
+
+fn add_exact(p: &mut TransferPlan, src: &Path, dst: &Path, mode: TransferMode, same_vol: bool) -> Result<(), String> {
+    if reparse_ancestor(src) || reparse_ancestor(dst) {
+        return Err("Reparse points are not supported by undo".into());
+    }
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("The item is missing".into()),
+        Err(e) => return Err(format!("Cannot inspect {}: {e}", src.display())),
+    };
+    if is_reparse(&meta) {
+        return Err("Reparse points are not supported by undo".into());
+    }
+    if meta.is_dir() {
+        if mode == TransferMode::Move && same_vol {
+            p.jobs.push(Job { src: src.to_path_buf(), dst: dst.to_path_buf(), size: 0, op: JobOp::MoveWhole });
+            return Ok(());
+        }
+        p.mkdirs.push(dst.to_path_buf());
+        if mode == TransferMode::Move {
+            p.prune_dirs.push(src.to_path_buf());
+        }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))? {
+            entries.push(entry.map_err(|e| format!("Cannot read {}: {e}", src.display()))?.path());
+        }
+        entries.sort();
+        for child in entries {
+            let Some(name) = child.file_name() else { continue };
+            add_exact(p, &child, &dst.join(name), mode, same_vol)?;
+        }
+    } else {
+        p.jobs.push(Job { src: src.to_path_buf(), dst: dst.to_path_buf(), size: meta.len(), op: JobOp::Copy { move_source: mode == TransferMode::Move, replace: false, same_volume: same_vol } });
     }
     Ok(())
 }
@@ -791,8 +948,58 @@ impl Job {
 }
 
 pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<TransferReceipt, String> {
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
     for d in &plan.mkdirs {
-        std::fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
+        match std::fs::symlink_metadata(d) {
+            Ok(meta) => {
+                if !meta.is_dir() || is_reparse(&meta) {
+                    return Err(format!("Cannot create {}: not a folder", d.display()));
+                }
+                if plan.strict_exact && !created_dirs.contains(d) {
+                    return Err("The destination already exists".into());
+                }
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", d.display())),
+        }
+        let mut missing: Vec<PathBuf> = vec![d.clone()];
+        let mut cur = d.parent();
+        while let Some(p) = cur {
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if !meta.is_dir() || is_reparse(&meta) {
+                        return Err(format!("Cannot create {}: a parent is not a folder", d.display()));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(p.to_path_buf());
+                    cur = p.parent();
+                }
+                Err(e) => return Err(format!("Cannot inspect {}: {e}", p.display())),
+            }
+        }
+        missing.reverse();
+        for dir in missing {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    if !created_dirs.contains(&dir) {
+                        created_dirs.push(dir);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+                    if !meta.is_dir() || is_reparse(&meta) {
+                        return Err(format!("Cannot create {}: not a folder", dir.display()));
+                    }
+                    if plan.strict_exact {
+                        return Err("The destination already exists".into());
+                    }
+                }
+                Err(e) => return Err(format!("Cannot create {}: {e}", dir.display())),
+            }
+        }
     }
     let threads =
         options.threads.unwrap_or_else(|| default_workers(plan.jobs.first().map(|j| j.src.as_path()).unwrap_or(&plan.destination), &plan.destination)).clamp(1, 32).min(plan.jobs.len().max(1));
@@ -931,6 +1138,9 @@ pub fn execute(plan: &TransferPlan, options: &TransferOptions) -> Result<Transfe
     r.skipped = plan.skipped.clone();
     r.shell_fallback.extend(plan.shell_fallback.clone());
     r.fallback_pairs.extend(plan.fallback_pairs.clone());
+    r.roots = plan.roots.clone();
+    r.replaced = plan.replaced.clone();
+    r.created_dirs = created_dirs;
     r.cancelled = cancelled.load(Ordering::Acquire) || options.control.is_cancelled();
     if r.cancelled {
         return Err("cancelled".into());
