@@ -113,6 +113,7 @@ pub struct Browser {
     lower_names: Vec<String>,
     lower_exts: Vec<Option<String>>,
     visible: Vec<usize>,
+    match_positions: Vec<Vec<usize>>,
     history: Vec<PathBuf>,
     ahead: Vec<PathBuf>,
     query: String,
@@ -134,6 +135,7 @@ impl Browser {
             lower_names: Vec::new(),
             lower_exts: Vec::new(),
             visible: Vec::new(),
+            match_positions: Vec::new(),
             history: Vec::new(),
             ahead: Vec::new(),
             query: String::new(),
@@ -156,6 +158,13 @@ impl Browser {
     }
     pub fn visible_indices(&self) -> &[usize] {
         &self.visible
+    }
+    pub fn match_positions(&self, entry_index: usize) -> &[usize] {
+        self.match_positions.get(entry_index).map(Vec::as_slice).unwrap_or(&[])
+    }
+    /// Total entries in the active folder after hidden-file filtering (before query filtering).
+    pub fn total_unfiltered_count(&self) -> usize {
+        (0..self.entries.len()).filter(|&i| self.is_entry_unhidden(i)).count()
     }
     pub fn query(&self) -> &str {
         &self.query
@@ -195,10 +204,9 @@ impl Browser {
         self.lower_exts = self.entries.iter().map(|e| if e.folder { None } else { e.path.extension().map(|x| x.to_string_lossy().to_lowercase()) }).collect();
     }
 
-    fn is_entry_visible(&self, index: usize) -> bool {
+    fn is_entry_unhidden(&self, index: usize) -> bool {
         let entry = &self.entries[index];
-        let hidden_ok = !entry.hidden || self.show_hidden || self.revealed_hidden.as_deref() == Some(entry.path.as_path());
-        hidden_ok && (self.query_lower.is_empty() || self.lower_names[index].contains(&self.query_lower))
+        !entry.hidden || self.show_hidden || self.revealed_hidden.as_deref() == Some(entry.path.as_path())
     }
 
     fn prune_hidden_selection(&mut self) {
@@ -222,7 +230,35 @@ impl Browser {
     }
 
     fn rebuild_visible(&mut self) {
-        let mut visible: Vec<usize> = (0..self.entries.len()).filter(|&i| self.is_entry_visible(i)).collect();
+        self.match_positions.clear();
+        self.match_positions.resize_with(self.entries.len(), Vec::new);
+        if !self.query_lower.is_empty() {
+            let mut scored: Vec<(usize, u32)> = Vec::new();
+            for i in 0..self.entries.len() {
+                if !self.is_entry_unhidden(i) {
+                    continue;
+                }
+                if let Some(hit) = crate::files::search::fuzzy_match(&self.query, &self.entries[i].name) {
+                    self.match_positions[i] = hit.positions;
+                    scored.push((i, hit.score));
+                }
+            }
+            let (entries, lower_names) = (&self.entries, &self.lower_names);
+            scored.sort_unstable_by(|&(a, sa), &(b, sb)| {
+                sb.cmp(&sa)
+                    .then_with(|| match (entries[a].folder, entries[b].folder) {
+                        (true, false) => Ordering::Less,
+                        (false, true) => Ordering::Greater,
+                        _ => Ordering::Equal,
+                    })
+                    .then_with(|| lower_names[a].cmp(&lower_names[b]))
+                    .then_with(|| entries[a].name.cmp(&entries[b].name))
+                    .then_with(|| entries[a].path.cmp(&entries[b].path))
+            });
+            self.visible = scored.into_iter().map(|(i, _)| i).collect();
+            return;
+        }
+        let mut visible: Vec<usize> = (0..self.entries.len()).filter(|&i| self.is_entry_unhidden(i)).collect();
         let (entries, lower_names, lower_exts, sort) = (&self.entries, &self.lower_names, &self.lower_exts, self.sort);
         visible.sort_unstable_by(|&a, &b| {
             let folders = match (entries[a].folder, entries[b].folder) {
@@ -567,6 +603,7 @@ impl Browser {
         self.lower_names.clear();
         self.lower_exts.clear();
         self.visible.clear();
+        self.match_positions.clear();
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
@@ -980,5 +1017,25 @@ mod tests {
         assert_eq!(c.visible_indices().len(), 2);
         assert_eq!(c.cursor(), Some(Path::new(r"C:\d\.secret")));
         assert!(c.cursor_position().is_some());
+    }
+
+    #[test]
+    fn fuzzy_query_ranks_matches_and_exposes_positions_and_unfiltered_total() {
+        let mut b = Browser::new(PathBuf::from(r"C:\d"));
+        let mut hidden = file(".secret-readme.md", Some(10), None);
+        hidden.hidden = true;
+        b.set_entries(vec![file("notes.txt", Some(1), None), file("README.md", Some(2), None), file("read-me-later.md", Some(3), None), hidden]);
+        assert_eq!(b.total_unfiltered_count(), 3);
+        b.set_query("rmd");
+        assert_eq!(b.total_unfiltered_count(), 3);
+        let names: Vec<&str> = b.visible_indices().iter().map(|&i| b.entries()[i].name.as_str()).collect();
+        assert_eq!(names[0], "README.md");
+        assert!(names.contains(&"read-me-later.md"));
+        assert!(!names.contains(&"notes.txt"));
+        assert!(!names.contains(&".secret-readme.md"));
+        let readme_idx = b.visible_indices()[0];
+        assert_eq!(b.match_positions(readme_idx), &[0, 7, 8]);
+        b.set_query("");
+        assert!(b.match_positions(readme_idx).is_empty());
     }
 }

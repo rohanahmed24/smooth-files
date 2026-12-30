@@ -10,6 +10,7 @@ use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::AppConfig;
 use smooth_core::date::Date;
 use smooth_core::files::browse::{Activation, Browser, Entry, Sort, SortKey, Tracker};
+use smooth_core::files::search::{DeepResult, SearchScope};
 use smooth_core::files::{rename_selection, validate_name, FileCommand};
 use smooth_core::i18n::{language_code, plural, tr};
 use smooth_core::rect;
@@ -66,6 +67,8 @@ pub const TOOLBAR: f32 = 40.0;
 pub const COLUMN: f32 = 28.0;
 pub const STATUS: f32 = 26.0;
 pub const ROW_H: f32 = 34.0;
+const SEARCH_BAR_H: f32 = 32.0;
+const DEEP_ROW_H: f32 = 44.0;
 const CRUMB_GAP: f32 = 18.0;
 const CRUMB_PILL_X: f32 = 122.0;
 const CRUMB_TEXT_X: f32 = CRUMB_PILL_X + 11.0;
@@ -88,6 +91,7 @@ pub enum WorkspacePreview {
     Palette,
     Bookmarks,
     Settings,
+    Search,
     TransferCard,
     ConflictSheet,
     DndDropHighlight,
@@ -176,6 +180,10 @@ pub enum Outcome {
     OpenSettings,
     ToggleHiddenFiles,
     SettingsChanged(SettingsAction),
+    StartDeepSearch { id: u64, root: PathBuf, query: String, show_hidden: bool },
+    CancelDeepSearch,
+    RevealInFolder { folder: PathBuf, item: PathBuf },
+    OpenFolderNewTab { folder: PathBuf, select: Option<PathBuf> },
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +208,7 @@ struct Menu {
     focus: usize,
     anchor: (f32, f32),
     bookmark_index: Option<usize>,
+    search_index: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,6 +380,14 @@ pub struct FilesView {
     transfer: TransferUi,
     settings: Option<SettingsSheet>,
     show_hidden: bool,
+    search_scope: SearchScope,
+    search_id: u64,
+    deep_searching: bool,
+    deep_capped: bool,
+    deep_scanned_dirs: u64,
+    deep_results: Vec<DeepResult>,
+    deep_selected: Option<usize>,
+    deep_scroll: usize,
     swallow_char: bool,
     toast: Option<Toast>,
     drop_highlight: Option<PathBuf>,
@@ -439,6 +456,14 @@ impl FilesView {
             transfer: TransferUi::default(),
             settings: None,
             show_hidden: false,
+            search_scope: SearchScope::ThisFolder,
+            search_id: 0,
+            deep_searching: false,
+            deep_capped: false,
+            deep_scanned_dirs: 0,
+            deep_results: Vec::new(),
+            deep_selected: None,
+            deep_scroll: 0,
             swallow_char: false,
             toast: None,
             drop_highlight: None,
@@ -832,6 +857,44 @@ impl FilesView {
                 self.editor = None;
                 self.menu = None;
             }
+            WorkspacePreview::Search => {
+                self.settings = None;
+                self.palette = None;
+                self.menu = None;
+                self.filter_focus = true;
+                self.search_scope = SearchScope::Subfolders;
+                self.deep_searching = false;
+                self.deep_capped = false;
+                self.deep_scanned_dirs = 14;
+                let root = self.browser.folder().to_path_buf();
+                let is_bn = language_code() == "bn";
+                let query = if is_bn { "স্ক্রিন" } else { "scr" };
+                self.browser.set_query(query);
+                let make_hit = |name: &str, rel_dir: &str, folder: bool, size: Option<u64>, modified: i64| {
+                    let path = if rel_dir.is_empty() { root.join(name) } else { root.join(rel_dir).join(name) };
+                    let m = smooth_core::files::search::deep_match(query, name, rel_dir).unwrap_or(smooth_core::files::search::FuzzyMatch { score: 500, positions: Vec::new() });
+                    DeepResult { name: name.into(), path, rel_dir: rel_dir.into(), folder, hidden: false, size, modified: Some(modified), score: m.score, positions: m.positions }
+                };
+                self.deep_results = if is_bn {
+                    vec![
+                        make_hit("স্ক্রিনশট.png", "", false, Some(184_320), 1_767_398_400),
+                        make_hit("স্ক্রিন-লেআউট.fig", r"design\ui", false, Some(1_248_512), 1_767_312_000),
+                        make_hit("স্ক্রিন-রিভিউ", r"প্রকল্প\ক্যাপচার", true, None, 1_767_225_600),
+                        make_hit("অনেক_লম্বা_বাংলা_স্ক্রিনশট_নোট_২০২৬.md", r"docs\বাংলা-নথি", false, Some(4_096), 1_767_139_200),
+                        make_hit("ডিসপ্লে-স্ক্রিন-টেস্ট.rs", r"crates\smooth-files\src", false, Some(12_800), 1_767_139_200),
+                    ]
+                } else {
+                    vec![
+                        make_hit("screenshot-review.png", r"assets\captures", false, Some(245_760), 1_767_398_400),
+                        make_hit("scroll_view.rs", r"crates\smooth-files\src", false, Some(18_432), 1_767_312_000),
+                        make_hit("screen-specs", r"design\v03", true, None, 1_767_225_600),
+                        make_hit("smooth_core.rs", r"crates\files-core\src", false, Some(9_216), 1_767_139_200),
+                        make_hit("স্ক্রিনশট-capture.png", r"প্রকল্প\স্ক্রিনশট", false, Some(184_320), 1_767_139_200),
+                    ]
+                };
+                self.deep_selected = Some(0);
+                self.deep_scroll = 0;
+            }
             WorkspacePreview::TransferCard => {
                 self.transfer = TransferUi::default();
                 self.transfer.now_ms = 5_000;
@@ -980,12 +1043,23 @@ impl FilesView {
     /// Bounded UIA rows: only currently visible entries, with their painted client rectangles.
     pub fn uia_rows(&self, w: f32, h: f32) -> (Rect, Vec<UiaRow>) {
         let sidebar = Self::sidebar_width(w);
-        let rows_y = HEADER + TOOLBAR + COLUMN;
+        let rows_y = self.rows_top();
         let list = rect(sidebar, rows_y, (w - sidebar).max(0.0), (h - STATUS - rows_y).max(0.0));
+        if self.is_deep_results_view() {
+            let mut rows = Vec::new();
+            let cap = self.active_rows_for(h);
+            for (line, pos) in self.deep_range(cap).enumerate() {
+                let Some(hit) = self.deep_results.get(pos) else { continue };
+                let y = rows_y + line as f32 * DEEP_ROW_H;
+                let selected = self.deep_selected == Some(pos);
+                rows.push(UiaRow { name: hit.name.clone(), path: hit.path.clone(), selected, focused: selected, rect: rect(sidebar + 6.0, y, (w - sidebar - 12.0).max(0.0), DEEP_ROW_H) });
+            }
+            return (list, rows);
+        }
         let entries = self.browser.entries();
         let visible = self.browser.visible_indices();
         let mut rows = Vec::new();
-        for (line, pos) in self.view_range(Self::rows_for(h)).enumerate() {
+        for (line, pos) in self.view_range(self.active_rows_for(h)).enumerate() {
             let Some(&index) = visible.get(pos) else { continue };
             let entry = &entries[index];
             let y = rows_y + line as f32 * ROW_H;
@@ -1068,11 +1142,168 @@ impl FilesView {
             self.filter_focus = false;
             self.scroll_top = 0;
             self.snap_cursor = false;
+            self.reset_search_state();
         }
         if let Some(select) = &select {
             self.browser.reveal(select.clone());
         }
         self.begin_listing_with_reveal(folder, select)
+    }
+
+    fn search_bar_visible(&self) -> bool {
+        self.filter_focus || !self.browser.query().is_empty() || self.search_scope == SearchScope::Subfolders
+    }
+
+    fn is_deep_results_view(&self) -> bool {
+        self.search_scope == SearchScope::Subfolders && !self.browser.query().trim().is_empty()
+    }
+
+    fn search_bar_height(&self) -> f32 {
+        if self.search_bar_visible() {
+            SEARCH_BAR_H
+        } else {
+            0.0
+        }
+    }
+
+    fn columns_top(&self) -> f32 {
+        HEADER + TOOLBAR + self.search_bar_height()
+    }
+
+    fn rows_top(&self) -> f32 {
+        self.columns_top() + COLUMN
+    }
+
+    fn active_row_height(&self) -> f32 {
+        if self.is_deep_results_view() {
+            DEEP_ROW_H
+        } else {
+            ROW_H
+        }
+    }
+
+    fn active_rows_for(&self, h: f32) -> usize {
+        (((h - STATUS - self.rows_top()).max(0.0)) / self.active_row_height()).floor().max(0.0) as usize
+    }
+
+    fn deep_range(&self, rows: usize) -> Range<usize> {
+        let total = self.deep_results.len();
+        let max = total.saturating_sub(rows);
+        let start = self.deep_scroll.min(max);
+        start..(start + rows).min(total)
+    }
+
+    fn reveal_deep_selection(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let Some(pos) = self.deep_selected else {
+            return;
+        };
+        if pos < self.deep_scroll {
+            self.deep_scroll = pos;
+        } else if pos >= self.deep_scroll + rows {
+            self.deep_scroll = pos + 1 - rows;
+        }
+    }
+
+    fn search_scope_rects(&self, w: f32) -> (Rect, Rect) {
+        let sidebar = Self::sidebar_width(w);
+        let y = HEADER + TOOLBAR + 4.0;
+        let seg_w = if w < 760.0 { 92.0 } else { 104.0 };
+        let first = rect(sidebar + 12.0, y, seg_w, 24.0);
+        let second = rect(first.x + first.w + 2.0, y, seg_w, 24.0);
+        (first, second)
+    }
+
+    fn reset_search_state(&mut self) {
+        self.search_scope = SearchScope::ThisFolder;
+        self.search_id = self.search_id.wrapping_add(1);
+        self.deep_searching = false;
+        self.deep_capped = false;
+        self.deep_scanned_dirs = 0;
+        self.deep_results.clear();
+        self.deep_selected = None;
+        self.deep_scroll = 0;
+    }
+
+    fn start_or_refresh_deep_search(&mut self) -> Outcome {
+        let query = self.browser.query().trim().to_owned();
+        self.search_id = self.search_id.wrapping_add(1).max(1);
+        self.deep_results.clear();
+        self.deep_selected = None;
+        self.deep_scroll = 0;
+        self.deep_capped = false;
+        self.deep_scanned_dirs = 0;
+        if query.is_empty() {
+            self.deep_searching = false;
+            return Outcome::CancelDeepSearch;
+        }
+        self.deep_searching = true;
+        Outcome::StartDeepSearch { id: self.search_id, root: self.browser.folder().to_path_buf(), query, show_hidden: self.show_hidden }
+    }
+
+    /// Receive an incremental batch of deep search results from the background worker.
+    pub fn on_search_batch(&mut self, window: u64, id: u64, batch: smooth_platform::search::SearchBatch) -> bool {
+        if !self.accepts(window) || id != self.search_id || self.search_scope != SearchScope::Subfolders {
+            return false;
+        }
+        let selected_path = self.deep_selected.and_then(|i| self.deep_results.get(i)).map(|r| r.path.clone());
+        self.deep_scanned_dirs = batch.scanned_dirs;
+        for hit in batch.hits {
+            self.deep_results.push(DeepResult {
+                name: hit.name,
+                path: hit.path,
+                rel_dir: hit.rel_dir,
+                folder: hit.folder,
+                hidden: hit.hidden,
+                size: hit.size,
+                modified: hit.modified,
+                score: hit.score,
+                positions: hit.positions,
+            });
+        }
+        self.deep_results
+            .sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| b.folder.cmp(&a.folder)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.path.cmp(&b.path)));
+        if let Some(sel_path) = selected_path {
+            self.deep_selected = self.deep_results.iter().position(|r| r.path == sel_path);
+        }
+        true
+    }
+
+    /// Mark an in-flight recursive search complete (or cancelled).
+    pub fn on_search_done(&mut self, window: u64, id: u64, done: smooth_platform::search::SearchDone) -> bool {
+        if !self.accepts(window) || id != self.search_id {
+            return false;
+        }
+        self.deep_searching = false;
+        self.deep_capped = done.capped;
+        self.deep_scanned_dirs = done.scanned_dirs;
+        true
+    }
+
+    pub fn deep_search_restart_if_active(&mut self) -> Option<Outcome> {
+        if self.is_deep_results_view() {
+            Some(self.start_or_refresh_deep_search())
+        } else {
+            None
+        }
+    }
+
+    fn activate_deep_result(&mut self, index: usize) -> Outcome {
+        let Some(hit) = self.deep_results.get(index).cloned() else {
+            return Outcome::None;
+        };
+        if hit.folder {
+            self.browser.set_query("");
+            self.reset_search_state();
+            self.browser.navigate(hit.path.clone());
+            self.workspace.set_active_path(&hit.path);
+            self.session_dirty = true;
+            self.finish_navigation(hit.path)
+        } else {
+            Outcome::OpenPath(hit.path)
+        }
     }
 
     pub fn apply_listing(&mut self, id: u64, folder: PathBuf, result: Result<Vec<Row>, ListError>) -> bool {
@@ -1181,11 +1412,18 @@ impl FilesView {
         rect(filter.x + filter.w - 30.0, filter.y + 4.0, 24.0, 24.0)
     }
 
-    fn clear_filter(&mut self) {
+    fn clear_filter(&mut self) -> Outcome {
+        let was_deep = self.deep_searching || self.search_scope == SearchScope::Subfolders;
         self.browser.set_query("");
+        self.reset_search_state();
         self.scroll_top = 0;
         self.filter_focus = true;
         self.focus_visible = true;
+        if was_deep {
+            Outcome::CancelDeepSearch
+        } else {
+            Outcome::Changed
+        }
     }
 
     /// Shared paint/hit layout for breadcrumbs. Long paths collapse to root › … › current.
@@ -1383,8 +1621,7 @@ impl FilesView {
                 return Outcome::OpenSettings;
             }
             if !self.browser.query().is_empty() && Self::filter_clear_rect(w).contains(x, y) {
-                self.clear_filter();
-                return Outcome::Changed;
+                return self.clear_filter();
             }
             if filter.contains(x, y) {
                 self.filter_focus = true;
@@ -1420,9 +1657,33 @@ impl FilesView {
             }
             return Outcome::Changed;
         }
+        // Search context bar (scope toggle: This folder / Subfolders).
+        if self.search_bar_visible() && !right && x >= sidebar && y >= HEADER + TOOLBAR && y < self.columns_top() {
+            let (this_btn, sub_btn) = self.search_scope_rects(w);
+            if this_btn.contains(x, y) {
+                if self.search_scope != SearchScope::ThisFolder {
+                    self.reset_search_state();
+                    self.scroll_top = 0;
+                    return Outcome::CancelDeepSearch;
+                }
+                return Outcome::Changed;
+            }
+            if sub_btn.contains(x, y) {
+                if self.search_scope != SearchScope::Subfolders {
+                    self.search_scope = SearchScope::Subfolders;
+                    self.filter_focus = true;
+                    if !self.browser.query().trim().is_empty() {
+                        return self.start_or_refresh_deep_search();
+                    }
+                    return Outcome::Changed;
+                }
+                return Outcome::Changed;
+            }
+            return Outcome::Changed;
+        }
         // Column headers.
-        let col_y = HEADER + TOOLBAR;
-        if y >= col_y && y < col_y + COLUMN && x >= sidebar {
+        let col_y = self.columns_top();
+        if y >= col_y && y < col_y + COLUMN && x >= sidebar && !self.is_deep_results_view() {
             let columns = Columns::new(w, sidebar);
             let key = if x < columns.size_x {
                 Some(SortKey::Name)
@@ -1568,25 +1829,40 @@ impl FilesView {
             return Outcome::Changed;
         }
         let sidebar = Self::sidebar_width(w);
-        let rows_y = HEADER + TOOLBAR + COLUMN;
-        let rows = Self::rows_for(h);
-        if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
-            if let Some(pos) = self.row_position(x, y, w, h, rows) {
-                if right {
-                    if self.entry_at_position(pos).is_some() {
-                        self.item_menu_from_row(pos, x, y, w, h);
-                        return Outcome::Changed;
-                    }
-                } else if self.body() == Body::Rows {
-                    self.browser.click(pos, ctrl, shift);
+        let rows_y = self.rows_top();
+        if self.is_deep_results_view() {
+            let rows = self.active_rows_for(h);
+            if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
+                if let Some(pos) = self.deep_row_position(x, y, w, h, rows) {
+                    self.deep_selected = Some(pos);
                     self.filter_focus = false;
                     self.focus_visible = true;
+                    if right {
+                        self.open_search_menu_at(pos, x, y, w, h);
+                    }
                     return Outcome::Changed;
                 }
             }
-            if right && self.body() != Body::Error {
-                self.open_menu_at(MenuKind::Canvas, x, y, w, h);
-                return Outcome::Changed;
+        } else {
+            let rows = self.active_rows_for(h);
+            if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
+                if let Some(pos) = self.row_position(x, y, w, h, rows) {
+                    if right {
+                        if self.entry_at_position(pos).is_some() {
+                            self.item_menu_from_row(pos, x, y, w, h);
+                            return Outcome::Changed;
+                        }
+                    } else if self.body() == Body::Rows {
+                        self.browser.click(pos, ctrl, shift);
+                        self.filter_focus = false;
+                        self.focus_visible = true;
+                        return Outcome::Changed;
+                    }
+                }
+                if right && self.body() != Body::Error {
+                    self.open_menu_at(MenuKind::Canvas, x, y, w, h);
+                    return Outcome::Changed;
+                }
             }
         }
         let outcome = self.press_caption_button(pointer, shared);
@@ -1604,12 +1880,26 @@ impl FilesView {
         if self.transfer.sheet.is_some() || self.settings.is_some() || self.transfer.card_contains(w, h, x, y) {
             return Outcome::None;
         }
-        if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() || self.body() != Body::Rows {
+        if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
             return Outcome::None;
         }
         let sidebar = Self::sidebar_width(w);
-        let rows_y = HEADER + TOOLBAR + COLUMN;
-        let rows = Self::rows_for(h);
+        let rows_y = self.rows_top();
+        if self.is_deep_results_view() {
+            let rows = self.active_rows_for(h);
+            if x >= sidebar && y >= rows_y && y < h - STATUS {
+                if let Some(pos) = self.deep_row_position(x, y, w, h, rows) {
+                    self.deep_selected = Some(pos);
+                    self.focus_visible = true;
+                    return self.activate_deep_result(pos);
+                }
+            }
+            return Outcome::None;
+        }
+        if self.body() != Body::Rows {
+            return Outcome::None;
+        }
+        let rows = self.active_rows_for(h);
         if x >= sidebar && y >= rows_y && y < h - STATUS {
             if let Some(pos) = self.row_position(x, y, w, h, rows) {
                 self.browser.click(pos, false, false);
@@ -1630,12 +1920,27 @@ impl FilesView {
         if x < sidebar || rows == 0 {
             return None;
         }
-        let rows_y = HEADER + TOOLBAR + COLUMN;
+        let rows_y = self.rows_top();
         if y < rows_y || y >= h - STATUS {
             return None;
         }
         let line = ((y - rows_y) / ROW_H).floor() as usize;
         let range = self.view_range(rows);
+        let pos = range.start + line;
+        (pos < range.end).then_some(pos)
+    }
+
+    fn deep_row_position(&self, x: f32, y: f32, w: f32, h: f32, rows: usize) -> Option<usize> {
+        let sidebar = Self::sidebar_width(w);
+        if x < sidebar || rows == 0 {
+            return None;
+        }
+        let rows_y = self.rows_top();
+        if y < rows_y || y >= h - STATUS {
+            return None;
+        }
+        let line = ((y - rows_y) / DEEP_ROW_H).floor() as usize;
+        let range = self.deep_range(rows);
         let pos = range.start + line;
         (pos < range.end).then_some(pos)
     }
@@ -1665,7 +1970,7 @@ impl FilesView {
         let bookmarked = match kind {
             MenuKind::Item => single_folder_path.as_deref().is_some_and(|p| self.bookmarks.contains(p)),
             MenuKind::Canvas => self.bookmarks.contains(self.browser.folder()),
-            MenuKind::Bookmark => false,
+            MenuKind::Bookmark | MenuKind::SearchResult => false,
         };
         let (can_move_up, can_move_down) = match (kind, bookmark_index) {
             (MenuKind::Bookmark, Some(idx)) => (idx > 0 && idx < self.bookmarks.len(), idx + 1 < self.bookmarks.len()),
@@ -1679,7 +1984,7 @@ impl FilesView {
         let entries = context_menu::entries_for(kind, ctx);
         let layout = context_menu::layout(x, y, w, h, &entries);
         let focus = context_menu::first_enabled(&entries).unwrap_or(0);
-        self.menu = Some(Menu { kind, entries, layout, focus, anchor: (x, y), bookmark_index: None });
+        self.menu = Some(Menu { kind, entries, layout, focus, anchor: (x, y), bookmark_index: None, search_index: None });
         self.filter_focus = false;
         self.location_focus = false;
         self.location_text.clear();
@@ -1693,7 +1998,21 @@ impl FilesView {
         let entries = context_menu::entries_for(MenuKind::Bookmark, ctx);
         let layout = context_menu::layout(x, y, w, h, &entries);
         let focus = context_menu::first_enabled(&entries).unwrap_or(0);
-        self.menu = Some(Menu { kind: MenuKind::Bookmark, entries, layout, focus, anchor: (x, y), bookmark_index: Some(index) });
+        self.menu = Some(Menu { kind: MenuKind::Bookmark, entries, layout, focus, anchor: (x, y), bookmark_index: Some(index), search_index: None });
+        self.filter_focus = false;
+        self.location_focus = false;
+        self.location_text.clear();
+    }
+
+    fn open_search_menu_at(&mut self, index: usize, x: f32, y: f32, w: f32, h: f32) {
+        if index >= self.deep_results.len() {
+            return;
+        }
+        let ctx = self.menu_context(MenuKind::SearchResult, None);
+        let entries = context_menu::entries_for(MenuKind::SearchResult, ctx);
+        let layout = context_menu::layout(x, y, w, h, &entries);
+        let focus = context_menu::first_enabled(&entries).unwrap_or(0);
+        self.menu = Some(Menu { kind: MenuKind::SearchResult, entries, layout, focus, anchor: (x, y), bookmark_index: None, search_index: Some(index) });
         self.filter_focus = false;
         self.location_focus = false;
         self.location_text.clear();
@@ -1713,12 +2032,13 @@ impl FilesView {
         let kind = menu.kind;
         let anchor = menu.anchor;
         let bookmark_index = menu.bookmark_index;
+        let search_index = menu.search_index;
         self.menu = None;
         match action {
             MenuAction::MoreOptions => {
                 let (paths, folder) = match kind {
                     MenuKind::Item => (self.selected_paths(), self.browser.folder().to_path_buf()),
-                    MenuKind::Canvas | MenuKind::Bookmark => (Vec::new(), self.browser.folder().to_path_buf()),
+                    MenuKind::Canvas | MenuKind::Bookmark | MenuKind::SearchResult => (Vec::new(), self.browser.folder().to_path_buf()),
                 };
                 return Outcome::ShellMenu { paths, folder, x: anchor.0, y: anchor.1 };
             }
@@ -1726,7 +2046,7 @@ impl FilesView {
                 let target = match kind {
                     MenuKind::Item => self.selected_single_folder(),
                     MenuKind::Canvas => Some(self.browser.folder().to_path_buf()),
-                    MenuKind::Bookmark => None,
+                    MenuKind::Bookmark | MenuKind::SearchResult => None,
                 };
                 if let Some(path) = target {
                     if self.bookmarks.add(path, None) {
@@ -1740,7 +2060,7 @@ impl FilesView {
                 let target = match kind {
                     MenuKind::Item => self.selected_single_folder(),
                     MenuKind::Canvas => Some(self.browser.folder().to_path_buf()),
-                    MenuKind::Bookmark => None,
+                    MenuKind::Bookmark | MenuKind::SearchResult => None,
                 };
                 if let Some(path) = target {
                     if self.bookmarks.remove(&path) {
@@ -1749,6 +2069,47 @@ impl FilesView {
                     }
                 }
                 return Outcome::None;
+            }
+            MenuAction::SearchOpen => {
+                let Some(idx) = search_index else {
+                    return Outcome::None;
+                };
+                return self.activate_deep_result(idx);
+            }
+            MenuAction::SearchRevealInFolder => {
+                let Some(hit) = search_index.and_then(|i| self.deep_results.get(i)).cloned() else {
+                    return Outcome::None;
+                };
+                let folder = hit.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.browser.folder().to_path_buf());
+                self.browser.set_query("");
+                self.reset_search_state();
+                self.filter_focus = false;
+                self.scroll_top = 0;
+                return Outcome::RevealInFolder { folder, item: hit.path };
+            }
+            MenuAction::SearchOpenNewTab => {
+                let Some(hit) = search_index.and_then(|i| self.deep_results.get(i)).cloned() else {
+                    return Outcome::None;
+                };
+                let (folder, select) = if hit.folder {
+                    (hit.path.clone(), None)
+                } else {
+                    let parent = hit.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.browser.folder().to_path_buf());
+                    (parent, Some(hit.path))
+                };
+                self.browser.set_query("");
+                self.reset_search_state();
+                self.workspace.open_tab(folder.clone());
+                self.session_dirty = true;
+                self.filter_focus = false;
+                self.scroll_top = 0;
+                return Outcome::OpenFolderNewTab { folder, select };
+            }
+            MenuAction::SearchCopyPath => {
+                let Some(hit) = search_index.and_then(|i| self.deep_results.get(i)) else {
+                    return Outcome::None;
+                };
+                return Outcome::CopyPath(hit.path.clone());
             }
             MenuAction::BookmarkOpen => {
                 let Some(path) = bookmark_index.and_then(|i| self.bookmarks.items().get(i)).map(|b| b.path.clone()) else {
@@ -2049,6 +2410,18 @@ impl FilesView {
             }
             WorkspaceCommand::OpenSettings => Outcome::OpenSettings,
             WorkspaceCommand::ToggleHiddenFiles => Outcome::ToggleHiddenFiles,
+            WorkspaceCommand::SearchSubfolders => {
+                self.location_focus = false;
+                self.location_text.clear();
+                self.filter_focus = true;
+                self.focus_visible = true;
+                self.search_scope = SearchScope::Subfolders;
+                if !self.browser.query().trim().is_empty() {
+                    self.start_or_refresh_deep_search()
+                } else {
+                    Outcome::Changed
+                }
+            }
         }
     }
 
@@ -2129,6 +2502,13 @@ impl FilesView {
                 self.open_bookmark_menu_at(0, 120.0, 310.0, w, h);
                 return;
             }
+            MenuKind::SearchResult => {
+                if self.deep_results.is_empty() {
+                    self.preview_workspace(WorkspacePreview::Search, w, h);
+                }
+                self.open_search_menu_at(0, w * 0.46, 190.0, w, h);
+                return;
+            }
         };
         self.open_menu_at(kind, ax, ay, w, h);
     }
@@ -2140,7 +2520,23 @@ impl FilesView {
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
             return Outcome::None;
         }
-        let rows = Self::rows_for(h);
+        if self.is_deep_results_view() {
+            let rows = self.active_rows_for(h);
+            if rows == 0 {
+                return Outcome::None;
+            }
+            let total = self.deep_results.len();
+            let max = total.saturating_sub(rows);
+            let step = ((delta / 120).abs().max(1) * 3) as usize;
+            if delta > 0 {
+                self.deep_scroll = self.deep_scroll.saturating_sub(step);
+            } else {
+                self.deep_scroll = self.deep_scroll.saturating_add(step).min(max);
+            }
+            self.deep_scroll = self.deep_scroll.min(max);
+            return Outcome::Changed;
+        }
+        let rows = self.active_rows_for(h);
         if rows == 0 {
             return Outcome::None;
         }
@@ -2156,6 +2552,22 @@ impl FilesView {
         Outcome::Changed
     }
 
+    fn filtered_count_text(&self) -> String {
+        let matched = self.browser.visible_indices().len();
+        let total = self.browser.total_unfiltered_count();
+        let total_items = plural(total as u64, "item", "items");
+        tr("{} of {}").replacen("{}", &matched.to_string(), 1).replacen("{}", &total_items, 1)
+    }
+
+    fn deep_count_text(&self) -> String {
+        let count_str = if self.deep_capped { format!("{}+", plural(self.deep_results.len() as u64, "item", "items")) } else { plural(self.deep_results.len() as u64, "item", "items") };
+        if self.deep_searching {
+            format!("{} · {}", tr("Searching subfolders…"), count_str)
+        } else {
+            count_str
+        }
+    }
+
     /// Selection summary shown in the status bar. Folders count as items but contribute no bytes;
     /// unknown file sizes are marked as a lower bound instead of being treated as zero.
     fn status_text(&self) -> String {
@@ -2167,7 +2579,10 @@ impl FilesView {
         if let Some(error) = &self.op_error {
             return error.clone();
         }
-        let mut status = plural(self.browser.visible_indices().len() as u64, "item", "items");
+        if self.is_deep_results_view() {
+            return self.deep_count_text();
+        }
+        let mut status = if !self.browser.query().trim().is_empty() { self.filtered_count_text() } else { plural(self.browser.visible_indices().len() as u64, "item", "items") };
         let summary = self.browser.selection_summary();
         if summary.count > 0 {
             status.push_str(&format!(" · {} {}", summary.count, tr("selected")));
@@ -2522,10 +2937,15 @@ impl FilesView {
             return Outcome::None;
         }
         if vk == 0x1B {
-            if self.filter_focus || !self.browser.query().is_empty() {
+            if self.filter_focus || !self.browser.query().is_empty() || self.search_scope == SearchScope::Subfolders {
+                let was_deep = self.deep_searching || self.search_scope == SearchScope::Subfolders;
                 self.browser.set_query("");
+                self.reset_search_state();
                 self.filter_focus = false;
                 self.scroll_top = 0;
+                self.location_focus = false;
+                self.focus_visible = true;
+                return if was_deep { Outcome::CancelDeepSearch } else { Outcome::Changed };
             } else {
                 self.browser.clear_selection();
             }
@@ -2554,10 +2974,90 @@ impl FilesView {
             q.pop();
             self.browser.set_query(&q);
             self.scroll_top = 0;
+            if self.search_scope == SearchScope::Subfolders {
+                return self.start_or_refresh_deep_search();
+            }
             return Outcome::Changed;
+        }
+        if self.filter_focus && vk == 0x0D && !self.browser.query().trim().is_empty() {
+            if self.search_scope == SearchScope::ThisFolder {
+                self.search_scope = SearchScope::Subfolders;
+                return self.start_or_refresh_deep_search();
+            }
+            if !self.deep_searching && !self.deep_results.is_empty() {
+                let target = self.deep_selected.unwrap_or(0);
+                return self.activate_deep_result(target);
+            }
+            return self.start_or_refresh_deep_search();
         }
         if self.filter_focus && !matches!(vk, 0x26 | 0x28 | 0x24 | 0x23 | 0x21 | 0x22 | 0x0D | 0x09 | 0x25 | 0x27) {
             return Outcome::None;
+        }
+        if self.is_deep_results_view() {
+            if vk == 0x5D || (vk == 0x79 && shift && !ctrl && !alt) {
+                if let Some(pos) = self.deep_selected.or_else(|| (!self.deep_results.is_empty()).then_some(0)) {
+                    self.deep_selected = Some(pos);
+                    let (vw, vh) = self.viewport.get();
+                    let range = self.deep_range(self.active_rows_for(vh));
+                    let line = pos.saturating_sub(range.start);
+                    let ax = Self::sidebar_width(vw) + 40.0;
+                    let ay = self.rows_top() + line as f32 * DEEP_ROW_H + DEEP_ROW_H;
+                    self.open_search_menu_at(pos, ax, ay, vw, vh);
+                    return Outcome::Changed;
+                }
+                return Outcome::None;
+            }
+            if ctrl && shift && !alt && vk == 0x43 {
+                if let Some(hit) = self.deep_selected.and_then(|i| self.deep_results.get(i)) {
+                    return Outcome::CopyPath(hit.path.clone());
+                }
+                return Outcome::None;
+            }
+            let total = self.deep_results.len();
+            let deep_rows = self.active_rows_for(self.viewport.get().1).max(1);
+            self.focus_visible = true;
+            self.filter_focus = false;
+            return match vk {
+                0x26 | 0x25 if total > 0 => {
+                    let next = self.deep_selected.map(|i| i.saturating_sub(1)).unwrap_or(0);
+                    self.deep_selected = Some(next);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x28 | 0x27 if total > 0 => {
+                    let next = self.deep_selected.map(|i| (i + 1).min(total - 1)).unwrap_or(0);
+                    self.deep_selected = Some(next);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x24 if total > 0 => {
+                    self.deep_selected = Some(0);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x23 if total > 0 => {
+                    self.deep_selected = Some(total - 1);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x21 if total > 0 => {
+                    let next = self.deep_selected.unwrap_or(0).saturating_sub(deep_rows);
+                    self.deep_selected = Some(next);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x22 if total > 0 => {
+                    let next = (self.deep_selected.unwrap_or(0) + deep_rows).min(total - 1);
+                    self.deep_selected = Some(next);
+                    self.reveal_deep_selection(deep_rows);
+                    Outcome::Changed
+                }
+                0x0D if total > 0 => {
+                    let target = self.deep_selected.unwrap_or(0);
+                    self.activate_deep_result(target)
+                }
+                _ => Outcome::None,
+            };
         }
         if vk == 0x5D || (vk == 0x79 && shift && !ctrl && !alt) {
             return self.keyboard_menu();
@@ -2678,11 +3178,15 @@ impl FilesView {
         q.push(c);
         self.browser.set_query(&q);
         self.scroll_top = 0;
+        if self.search_scope == SearchScope::Subfolders {
+            return self.start_or_refresh_deep_search();
+        }
         Outcome::Changed
     }
 
     pub fn key_with_height(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, h: f32) -> Outcome {
-        let rows = Self::rows_for(h);
+        self.viewport.set((self.viewport.get().0, h));
+        let rows = self.active_rows_for(h);
         self.key(vk, ctrl, shift, alt, rows)
     }
 
@@ -2884,13 +3388,74 @@ impl FilesView {
         p.unclip();
         p.fill(rect(sidebar, HEADER + TOOLBAR, 1.0, h - HEADER - TOOLBAR), 0.0, skin.line);
 
+        // Optional calm search scope bar (visible when searching or Subfolders scope is active).
+        if self.search_bar_visible() {
+            let sby = HEADER + TOOLBAR;
+            p.fill(rect(sidebar + 1.0, sby, (w - sidebar - 1.0).max(0.0), SEARCH_BAR_H), 0.0, skin.chrome);
+            p.fill(rect(sidebar + 1.0, sby + SEARCH_BAR_H - 1.0, (w - sidebar - 1.0).max(0.0), 1.0), 0.0, skin.line);
+            let (this_btn, sub_btn) = self.search_scope_rects(w);
+            let track = rect(this_btn.x - 2.0, this_btn.y - 2.0, (sub_btn.x + sub_btn.w - this_btn.x) + 4.0, this_btn.h + 4.0);
+            p.fill(track, 7.0, skin.recessed);
+            p.stroke(track, 7.0, 1.0, skin.border);
+            for (scope, seg, label_key) in [(SearchScope::ThisFolder, this_btn, "This folder"), (SearchScope::Subfolders, sub_btn, "Subfolders")] {
+                let active = self.search_scope == scope;
+                if active {
+                    let fill = if self.high_contrast {
+                        pal.accent
+                    } else if pal.dark {
+                        pal.accent.alpha(0.24)
+                    } else {
+                        pal.accent.alpha(0.14)
+                    };
+                    p.fill(seg, 5.0, fill);
+                    p.stroke(seg, 5.0, 1.0, if self.high_contrast { pal.on_accent } else { pal.accent.alpha(if pal.dark { 0.45 } else { 0.35 }) });
+                } else if hovered(seg) {
+                    p.fill(seg, 5.0, skin.hover);
+                }
+                let fg = if active && self.high_contrast {
+                    pal.on_accent
+                } else if active {
+                    if pal.dark {
+                        rgb(0x7CC4FA)
+                    } else {
+                        rgb(0x0B57D0)
+                    }
+                } else {
+                    pal.dim
+                };
+                let shown = fit_text(p, tr(label_key), 11.5, if active { 600 } else { 500 }, (seg.w - 10.0).max(0.0));
+                text!(&shown, seg, 11.5, if active { 600 } else { 500 }, fg, Align::Center);
+            }
+            let badge_x = track.x + track.w + 14.0;
+            let badge_w = (w - badge_x - 16.0).max(0.0);
+            if badge_w > 24.0 {
+                let summary = if self.is_deep_results_view() {
+                    self.deep_count_text()
+                } else if !self.browser.query().trim().is_empty() {
+                    self.filtered_count_text()
+                } else if self.search_scope == SearchScope::Subfolders {
+                    tr("Search subfolders").to_string()
+                } else {
+                    plural(self.browser.total_unfiltered_count() as u64, "item", "items")
+                };
+                if self.deep_searching {
+                    let text_w = p.measure(&summary, 11.5, 500).min((badge_w - 14.0).max(0.0));
+                    let dot_x = (w - 16.0 - text_w - 12.0).max(badge_x);
+                    p.fill(rect(dot_x, sby + SEARCH_BAR_H * 0.5 - 3.0, 6.0, 6.0), 3.0, if pal.dark { rgb(0x7CC4FA) } else { pal.accent });
+                }
+                let shown = fit_text(p, &summary, 11.5, 500, badge_w);
+                text!(&shown, rect(badge_x, sby, badge_w, SEARCH_BAR_H), 11.5, 500, pal.dim, Align::Right);
+            }
+        }
+
         // Column headers.
         let columns = Columns::new(w, sidebar);
-        let cy = HEADER + TOOLBAR;
+        let cy = self.columns_top();
         p.fill(rect(sidebar, cy, w - sidebar, COLUMN), 0.0, skin.column);
         let sort = self.browser.sort();
+        let deep_mode = self.is_deep_results_view();
         let arrow = |key: SortKey| {
-            if sort.key == key {
+            if !deep_mode && self.browser.query().trim().is_empty() && sort.key == key {
                 if sort.ascending {
                     " ▲"
                 } else {
@@ -2922,97 +3487,192 @@ impl FilesView {
             p.stroke(rect(area.x + 2.0, area.y + 2.0, (area.w - 4.0).max(0.0), (area.h - 4.0).max(0.0)), 5.0, 1.5, pal.accent);
         }
         p.clip(area);
-        let entries = self.browser.entries();
-        let visible = self.browser.visible_indices();
-        if let Some(error) = &self.error {
-            text!(error, rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 500, pal.text, Align::Left);
-            let button = rect(sidebar + 24.0, rows_y + 88.0, 238.0, 34.0);
-            p.fill(button, 8.0, skin.recessed);
-            p.stroke(button, 8.0, 1.0, skin.border);
-            text!(tr("Open in Windows Explorer"), button, 12.5, 500, pal.text, Align::Center);
-        } else if self.loading && entries.is_empty() {
-            text!(tr("Loading…"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
-        } else if entries.is_empty() {
-            text!(tr("This folder is empty"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
-        } else if visible.is_empty() {
-            text!(tr("No matches"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
-        } else {
-            let rows = Self::rows_for(h);
-            let range = self.view_range(rows);
-            for (line, pos) in range.clone().enumerate() {
-                let entry = &entries[visible[pos]];
-                let y = rows_y + line as f32 * ROW_H;
-                let selected = self.browser.is_selected(visible[pos]);
-                let row = rect(sidebar + 8.0, y + 1.0, (w - sidebar - 16.0).max(0.0), ROW_H - 2.0);
+        let match_accent = |selected: bool| {
+            if self.high_contrast {
                 if selected {
-                    p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
-                    p.fill(rect(sidebar + 11.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, pal.accent);
-                } else if hovered(row) {
-                    p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
-                }
-                if entry.folder && self.drop_highlight.as_deref() == Some(entry.path.as_path()) {
-                    p.fill(row, 6.0, pal.accent.alpha(if pal.dark { 0.22 } else { 0.12 }));
-                    p.stroke(row, 6.0, 1.5, pal.accent);
-                }
-                let is_cursor = self.browser.cursor() == Some(entry.path.as_path());
-                if is_cursor && self.focus_visible {
-                    p.stroke(row, 6.0, 1.5, pal.accent);
-                }
-                let cut_row = self.cut_paths.contains(&entry.path);
-                let faded = |c: Color| if cut_row && !self.high_contrast { c.alpha(0.42) } else { c };
-                let on_row = if selected && self.high_contrast {
                     pal.on_accent
-                } else if selected {
-                    pal.text
                 } else {
-                    pal.dim
-                };
-                let icon_color = if selected && self.high_contrast {
-                    pal.on_accent
-                } else if entry.folder {
-                    if self.high_contrast {
+                    pal.accent
+                }
+            } else if pal.dark {
+                rgb(0x7CC4FA)
+            } else {
+                rgb(0x0B57D0)
+            }
+        };
+        if deep_mode {
+            if self.deep_results.is_empty() {
+                let msg = if self.deep_searching { tr("Searching subfolders…") } else { tr("No matches") };
+                text!(msg, rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
+            } else {
+                let rows = self.active_rows_for(h);
+                let range = self.deep_range(rows);
+                for (line, pos) in range.enumerate() {
+                    let hit = &self.deep_results[pos];
+                    let y = rows_y + line as f32 * DEEP_ROW_H;
+                    let selected = self.deep_selected == Some(pos);
+                    let row = rect(sidebar + 8.0, y + 1.0, (w - sidebar - 16.0).max(0.0), DEEP_ROW_H - 2.0);
+                    if selected {
+                        p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
+                        p.fill(rect(sidebar + 11.0, y + 10.0, 3.0, DEEP_ROW_H - 20.0), 1.5, if self.high_contrast { pal.on_accent } else { pal.accent });
+                    } else if hovered(row) {
+                        p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
+                    }
+                    if selected && self.focus_visible {
+                        p.stroke(row, 6.0, 1.5, pal.accent);
+                    }
+                    let on_row = if selected && self.high_contrast {
+                        pal.on_accent
+                    } else if selected {
                         pal.text
                     } else {
-                        skin.folder_icon
+                        pal.dim
+                    };
+                    let tmp_entry = Entry { name: hit.name.clone(), path: hit.path.clone(), folder: hit.folder, hidden: hit.hidden, size: hit.size, modified: hit.modified };
+                    let icon_color = if selected && self.high_contrast {
+                        pal.on_accent
+                    } else if hit.folder {
+                        if self.high_contrast {
+                            pal.text
+                        } else {
+                            skin.folder_icon
+                        }
+                    } else if self.high_contrast {
+                        pal.text
+                    } else {
+                        file_tint(&tmp_entry, &skin)
+                    };
+                    p.icon(entry_glyph(&tmp_entry), rect(sidebar + 18.0, y + 4.0, 18.0, 22.0), 14.0, icon_color);
+                    let name_fg = if selected { on_row } else { pal.text };
+                    draw_highlighted_fitted(p, &hit.name, &hit.positions, rect(columns.name_x, y + 4.0, columns.name_w, 20.0), 12.5, if selected { 600 } else { 500 }, name_fg, match_accent(selected));
+                    let subtitle_raw = if hit.rel_dir.is_empty() { tr("This folder") } else { hit.rel_dir.as_str() };
+                    let subtitle = fit_text(p, subtitle_raw, 11.0, 400, columns.name_w);
+                    let sub_color = if selected && self.high_contrast { pal.on_accent } else { pal.dim };
+                    text!(&subtitle, rect(columns.name_x, y + 23.0, columns.name_w, 16.0), 11.0, 400, sub_color, Align::Left);
+                    text!(&size_text(&tmp_entry), rect(columns.size_x, y, columns.size_w - SIZE_RIGHT_PAD, DEEP_ROW_H), 11.5, 400, if selected { on_row } else { pal.dim }, Align::Right);
+                    if columns.type_w > 0.0 {
+                        text!(&type_text(&tmp_entry), rect(columns.type_x, y, columns.type_w, DEEP_ROW_H), 11.5, 400, if selected { on_row } else { pal.dim }, Align::Left);
                     }
-                } else if self.high_contrast {
-                    pal.text
-                } else {
-                    file_tint(entry, &skin)
-                };
-                p.icon(entry_glyph(entry), rect(sidebar + 18.0, y, 18.0, ROW_H), 14.0, faded(icon_color));
-                if let Some(edit) = self.editor.as_ref().filter(|e| e.path == entry.path) {
-                    let field = rect(columns.name_x - 4.0, y + 3.0, (columns.name_w + 8.0).max(90.0), ROW_H - 6.0);
-                    p.fill(field, 5.0, skin.recessed);
-                    p.stroke(field, 5.0, 1.5, pal.accent);
-                    let a = edit.start.min(edit.end).min(edit.text.len());
-                    let b = edit.start.max(edit.end).min(edit.text.len());
-                    let before: String = edit.text[..a].iter().collect();
-                    let selected_text: String = edit.text[a..b].iter().collect();
-                    let bw = p.measure(&before, 12.5, 500);
-                    let sw = p.measure(&selected_text, 12.5, 500);
-                    p.clip(field);
-                    if !selected_text.is_empty() {
-                        p.fill(rect(columns.name_x + bw, y + 6.0, sw.max(1.0), ROW_H - 12.0), 3.0, pal.accent.alpha(0.35));
-                    }
-                    text!(&edit.name(), rect(columns.name_x, y, columns.name_w, ROW_H), 12.5, 500, pal.text, Align::Left);
-                    if selected_text.is_empty() {
-                        p.fill(rect(columns.name_x + bw, y + 7.0, 1.5, ROW_H - 14.0), 0.0, pal.accent);
-                    }
-                    p.unclip();
-                } else {
-                    text!(&entry.name, rect(columns.name_x, y, columns.name_w, ROW_H), 12.5, if selected { 600 } else { 400 }, faded(if selected { on_row } else { pal.text }), Align::Left);
+                    text!(&modified_text(hit.modified, self.utc_times), rect(columns.modified_x, y, columns.modified_w, DEEP_ROW_H), 11.5, 400, if selected { on_row } else { pal.dim }, Align::Left);
                 }
-                text!(&size_text(entry), rect(columns.size_x, y, columns.size_w - SIZE_RIGHT_PAD, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Right);
-                if columns.type_w > 0.0 {
-                    text!(&type_text(entry), rect(columns.type_x, y, columns.type_w, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Left);
+            }
+        } else {
+            let entries = self.browser.entries();
+            let visible = self.browser.visible_indices();
+            if let Some(error) = &self.error {
+                text!(error, rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 500, pal.text, Align::Left);
+                let button = rect(sidebar + 24.0, rows_y + 88.0, 238.0, 34.0);
+                p.fill(button, 8.0, skin.recessed);
+                p.stroke(button, 8.0, 1.0, skin.border);
+                text!(tr("Open in Windows Explorer"), button, 12.5, 500, pal.text, Align::Center);
+            } else if self.loading && entries.is_empty() {
+                text!(tr("Loading…"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
+            } else if entries.is_empty() {
+                text!(tr("This folder is empty"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
+            } else if visible.is_empty() {
+                text!(tr("No matches"), rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
+            } else {
+                let rows = self.active_rows_for(h);
+                let range = self.view_range(rows);
+                for (line, pos) in range.clone().enumerate() {
+                    let entry_index = visible[pos];
+                    let entry = &entries[entry_index];
+                    let y = rows_y + line as f32 * ROW_H;
+                    let selected = self.browser.is_selected(entry_index);
+                    let row = rect(sidebar + 8.0, y + 1.0, (w - sidebar - 16.0).max(0.0), ROW_H - 2.0);
+                    if selected {
+                        p.fill(row, 6.0, if self.high_contrast { pal.accent } else { skin.selected });
+                        p.fill(rect(sidebar + 11.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, pal.accent);
+                    } else if hovered(row) {
+                        p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
+                    }
+                    if entry.folder && self.drop_highlight.as_deref() == Some(entry.path.as_path()) {
+                        p.fill(row, 6.0, pal.accent.alpha(if pal.dark { 0.22 } else { 0.12 }));
+                        p.stroke(row, 6.0, 1.5, pal.accent);
+                    }
+                    let is_cursor = self.browser.cursor() == Some(entry.path.as_path());
+                    if is_cursor && self.focus_visible {
+                        p.stroke(row, 6.0, 1.5, pal.accent);
+                    }
+                    let cut_row = self.cut_paths.contains(&entry.path);
+                    let faded = |c: Color| if cut_row && !self.high_contrast { c.alpha(0.42) } else { c };
+                    let on_row = if selected && self.high_contrast {
+                        pal.on_accent
+                    } else if selected {
+                        pal.text
+                    } else {
+                        pal.dim
+                    };
+                    let icon_color = if selected && self.high_contrast {
+                        pal.on_accent
+                    } else if entry.folder {
+                        if self.high_contrast {
+                            pal.text
+                        } else {
+                            skin.folder_icon
+                        }
+                    } else if self.high_contrast {
+                        pal.text
+                    } else {
+                        file_tint(entry, &skin)
+                    };
+                    p.icon(entry_glyph(entry), rect(sidebar + 18.0, y, 18.0, ROW_H), 14.0, faded(icon_color));
+                    if let Some(edit) = self.editor.as_ref().filter(|e| e.path == entry.path) {
+                        let field = rect(columns.name_x - 4.0, y + 3.0, (columns.name_w + 8.0).max(90.0), ROW_H - 6.0);
+                        p.fill(field, 5.0, skin.recessed);
+                        p.stroke(field, 5.0, 1.5, pal.accent);
+                        let a = edit.start.min(edit.end).min(edit.text.len());
+                        let b = edit.start.max(edit.end).min(edit.text.len());
+                        let before: String = edit.text[..a].iter().collect();
+                        let selected_text: String = edit.text[a..b].iter().collect();
+                        let bw = p.measure(&before, 12.5, 500);
+                        let sw = p.measure(&selected_text, 12.5, 500);
+                        p.clip(field);
+                        if !selected_text.is_empty() {
+                            p.fill(rect(columns.name_x + bw, y + 6.0, sw.max(1.0), ROW_H - 12.0), 3.0, pal.accent.alpha(0.35));
+                        }
+                        text!(&edit.name(), rect(columns.name_x, y, columns.name_w, ROW_H), 12.5, 500, pal.text, Align::Left);
+                        if selected_text.is_empty() {
+                            p.fill(rect(columns.name_x + bw, y + 7.0, 1.5, ROW_H - 14.0), 0.0, pal.accent);
+                        }
+                        p.unclip();
+                    } else {
+                        let positions = self.browser.match_positions(entry_index);
+                        let name_color = faded(if selected { on_row } else { pal.text });
+                        if positions.is_empty() {
+                            let shown = fit_text(p, &entry.name, 12.5, if selected { 600 } else { 400 }, columns.name_w);
+                            text!(&shown, rect(columns.name_x, y, columns.name_w, ROW_H), 12.5, if selected { 600 } else { 400 }, name_color, Align::Left);
+                        } else {
+                            draw_highlighted_fitted(
+                                p,
+                                &entry.name,
+                                positions,
+                                rect(columns.name_x, y, columns.name_w, ROW_H),
+                                12.5,
+                                if selected { 600 } else { 500 },
+                                name_color,
+                                faded(match_accent(selected)),
+                            );
+                        }
+                    }
+                    text!(&size_text(entry), rect(columns.size_x, y, columns.size_w - SIZE_RIGHT_PAD, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Right);
+                    if columns.type_w > 0.0 {
+                        text!(&type_text(entry), rect(columns.type_x, y, columns.type_w, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Left);
+                    }
+                    text!(
+                        &modified_text(entry.modified, self.utc_times),
+                        rect(columns.modified_x, y, columns.modified_w, ROW_H),
+                        11.5,
+                        400,
+                        faded(if selected { on_row } else { pal.dim }),
+                        Align::Left
+                    );
                 }
-                text!(&modified_text(entry.modified, self.utc_times), rect(columns.modified_x, y, columns.modified_w, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Left);
             }
         }
         p.unclip();
 
-        if self.workspace.is_split() {
+        if self.workspace.is_split() && !self.is_deep_results_view() {
             self.paint_split(p, w, h, sidebar, pal, &skin);
         }
 
@@ -3616,6 +4276,18 @@ fn paint_keycap(p: &mut Painter, area: Rect, label: &str, color: Color, pal: &Pa
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_highlighted_fitted(p: &mut Painter, text: &str, positions: &[usize], area: Rect, size: f32, weight: u16, base: Color, accent: Color) {
+    let fitted = fit_text(p, text, size, weight, area.w);
+    if fitted == text {
+        draw_highlighted(p, text, positions, area, size, weight, base, accent);
+    } else {
+        let keep = fitted.chars().count().saturating_sub(1);
+        let clipped: Vec<usize> = positions.iter().copied().filter(|&i| i < keep).collect();
+        draw_highlighted(p, &fitted, &clipped, area, size, weight, base, accent);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_highlighted(p: &mut Painter, text: &str, positions: &[usize], area: Rect, size: f32, weight: u16, base: Color, accent: Color) {
     if positions.is_empty() || text.is_empty() {
         p.text(text, area, TextStyle { size, weight, align: Align::Left, color: base, wrap: false });
@@ -4006,7 +4678,7 @@ mod tests {
         let filter = FilesView::filter_rect(640.0);
         let clear = FilesView::filter_clear_rect(640.0);
         assert!(filter.contains(clear.x + clear.w / 2.0, clear.y + clear.h / 2.0));
-        view.clear_filter();
+        let _ = view.clear_filter();
         assert_eq!(view.browser.query(), "");
         assert!(view.filter_focus);
     }
@@ -4591,5 +5263,86 @@ mod tests {
         // Deterministic preview opens Settings sheet.
         view.preview_workspace(WorkspacePreview::Settings, 1000.0, 680.0);
         assert!(view.settings_open());
+    }
+
+    #[test]
+    fn fuzzy_filter_live_count_and_deep_search_lifecycle() {
+        smooth_core::i18n::set_language("en");
+        let mut view = FilesView::fixture();
+        // Focus search and type a fuzzy query ("rmd" matches README.md).
+        assert_eq!(view.key(0x46, true, false, false, 15), Outcome::Changed);
+        assert!(view.filter_focus);
+        for c in "rmd".chars() {
+            assert_eq!(view.char_input(c), Outcome::Changed);
+        }
+        assert_eq!(view.filtered_count_text(), "1 of 9 items");
+        assert!(view.status_text().starts_with("1 of 9 items"));
+
+        // Pressing Enter in search box launches recursive deep search.
+        let started = view.key(0x0D, false, false, false, 15);
+        let search_id = match started {
+            Outcome::StartDeepSearch { id, query, show_hidden, .. } => {
+                assert_eq!(query, "rmd");
+                assert!(!show_hidden);
+                id
+            }
+            other => panic!("expected StartDeepSearch, got {other:?}"),
+        };
+        assert!(view.is_deep_results_view());
+        assert!(view.deep_searching);
+
+        // Stale batch id is ignored; active batch populates and ranks deep results.
+        let batch = smooth_platform::search::SearchBatch {
+            hits: vec![
+                smooth_platform::search::SearchHit {
+                    name: "README.md".into(),
+                    path: PathBuf::from(r"C:\Projects\smooth\docs\README.md"),
+                    rel_dir: "docs".into(),
+                    folder: false,
+                    hidden: false,
+                    size: Some(128),
+                    modified: None,
+                    score: 900,
+                    positions: vec![0, 7, 8],
+                },
+                smooth_platform::search::SearchHit {
+                    name: "render-mod.rs".into(),
+                    path: PathBuf::from(r"C:\Projects\smooth\src\render-mod.rs"),
+                    rel_dir: "src".into(),
+                    folder: false,
+                    hidden: false,
+                    size: Some(256),
+                    modified: None,
+                    score: 500,
+                    positions: vec![0, 7, 9],
+                },
+            ],
+            scanned_dirs: 3,
+            scanned_items: 20,
+        };
+        assert!(!view.on_search_batch(view.session(), search_id + 99, batch.clone()));
+        assert!(view.on_search_batch(view.session(), search_id, batch));
+        assert_eq!(view.deep_results.len(), 2);
+        assert_eq!(view.deep_results[0].name, "README.md");
+        assert!(view.on_search_done(view.session(), search_id, smooth_platform::search::SearchDone { cancelled: false, total_hits: 2, scanned_dirs: 3, scanned_items: 20, capped: false },));
+        assert!(!view.deep_searching);
+
+        // Deep search result context menu: Reveal in folder, Copy path, Open in new tab.
+        view.open_search_menu_at(0, 300.0, 200.0, 1000.0, 680.0);
+        let copy_idx = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::SearchCopyPath).unwrap();
+        assert_eq!(view.activate_menu_index(copy_idx), Outcome::CopyPath(PathBuf::from(r"C:\Projects\smooth\docs\README.md")));
+
+        view.open_search_menu_at(0, 300.0, 200.0, 1000.0, 680.0);
+        let reveal_idx = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::SearchRevealInFolder).unwrap();
+        assert_eq!(view.activate_menu_index(reveal_idx), Outcome::RevealInFolder { folder: PathBuf::from(r"C:\Projects\smooth\docs"), item: PathBuf::from(r"C:\Projects\smooth\docs\README.md") });
+        assert!(!view.is_deep_results_view());
+
+        // Ctrl+Shift+F switches straight to Subfolders scope and Esc cancels cleanly.
+        assert_eq!(view.key(0x46, true, true, false, 15), Outcome::Changed);
+        assert_eq!(view.search_scope, SearchScope::Subfolders);
+        assert!(matches!(view.char_input('a'), Outcome::StartDeepSearch { .. }));
+        assert_eq!(view.key(0x1B, false, false, false, 15), Outcome::CancelDeepSearch);
+        assert_eq!(view.search_scope, SearchScope::ThisFolder);
+        assert_eq!(view.browser.query(), "");
     }
 }

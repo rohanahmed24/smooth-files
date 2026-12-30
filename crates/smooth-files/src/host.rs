@@ -115,11 +115,13 @@ pub struct Host {
     drop_layout: Arc<Mutex<DropLayout>>,
     drop_registration: Option<dnd::DropRegistration>,
     drag_origin: Option<(i32, i32, Vec<PathBuf>)>,
+    search_cancel: Option<(u64, Arc<std::sync::atomic::AtomicBool>)>,
     ole: Option<dnd::OleGuard>,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.cancel_deep_search();
         let _ = self.drop_registration.take();
     }
 }
@@ -187,6 +189,7 @@ pub fn run_mode(explicit_folder: Option<PathBuf>, fallback_home: PathBuf, backgr
         drop_layout: Arc::new(Mutex::new(DropLayout::default())),
         drop_registration: None,
         drag_origin: None,
+        search_cancel: None,
         ole,
     };
     if background {
@@ -258,6 +261,21 @@ impl Host {
         if session_modified {
             let _ = crate::storage::save_session(w.view().workspace());
         }
+    }
+
+    fn cancel_deep_search(&mut self) {
+        if let Some((_, cancel)) = self.search_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn start_deep_search(&mut self, id: u64, root: PathBuf, query: String, show_hidden: bool) {
+        self.cancel_deep_search();
+        let Some(window) = self.files.as_ref().map(|w| w.session()) else { return };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.search_cancel = Some((id, cancel.clone()));
+        let opts = smooth_platform::search::SearchOptions::new(root, query, show_hidden);
+        crate::jobs::files_search(&self.link, window, id, opts, cancel);
     }
 
     fn persist_dirty(&mut self) {
@@ -463,6 +481,21 @@ impl Host {
                     }
                 }
                 Msg::DndDrop { destination, sources, mode } => self.dnd_drop(destination, sources, mode),
+                Msg::SearchBatch { window, id, batch } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.view_mut().on_search_batch(window, id, batch) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                Msg::SearchDone { window, id, done } => {
+                    if self.search_cancel.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+                        self.search_cancel = None;
+                    }
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.view_mut().on_search_done(window, id, done) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
             }
             if self.quitting {
                 break;
@@ -476,6 +509,7 @@ impl Host {
             match e {
                 E::BackgroundHotkey => self.background_hotkey(),
                 E::BackgroundQuit => {
+                    self.cancel_deep_search();
                     self.persist_session_now();
                     self.quitting = true;
                 }
@@ -488,6 +522,7 @@ impl Host {
         }
         match e {
             E::Close => {
+                self.cancel_deep_search();
                 self.persist_session_now();
                 if self.background {
                     if self.transfer_pending.is_some() {
@@ -739,6 +774,7 @@ impl Host {
         match outcome {
             Outcome::None | Outcome::Changed | Outcome::Deferred(_) => {}
             Outcome::Navigate(path) => {
+                self.cancel_deep_search();
                 if let Some(w) = self.files.as_mut() {
                     w.show(path, None);
                 }
@@ -867,12 +903,32 @@ impl Host {
             Outcome::ToggleHiddenFiles => {
                 let next = !self.config.show_hidden;
                 self.config.show_hidden = next;
-                if let Some(w) = self.files.as_mut() {
+                let restart = if let Some(w) = self.files.as_mut() {
                     w.view_mut().set_show_hidden(next);
+                    w.view_mut().deep_search_restart_if_active()
+                } else {
+                    None
+                };
+                if let Some(Outcome::StartDeepSearch { id, root, query, show_hidden }) = restart {
+                    self.start_deep_search(id, root, query, show_hidden);
                 }
                 let _ = crate::storage::save_config(&self.config);
             }
             Outcome::SettingsChanged(action) => self.apply_settings_action(action),
+            Outcome::StartDeepSearch { id, root, query, show_hidden } => self.start_deep_search(id, root, query, show_hidden),
+            Outcome::CancelDeepSearch => self.cancel_deep_search(),
+            Outcome::RevealInFolder { folder, item } => {
+                self.cancel_deep_search();
+                if let Some(w) = self.files.as_mut() {
+                    w.show(folder, Some(item));
+                }
+            }
+            Outcome::OpenFolderNewTab { folder, select } => {
+                self.cancel_deep_search();
+                if let Some(w) = self.files.as_mut() {
+                    w.show(folder, select);
+                }
+            }
         }
         self.persist_dirty();
     }
@@ -901,8 +957,14 @@ impl Host {
             }
             SettingsAction::SetShowHidden(show) => {
                 self.config.show_hidden = show;
-                if let Some(w) = self.files.as_mut() {
+                let restart = if let Some(w) = self.files.as_mut() {
                     w.view_mut().set_show_hidden(show);
+                    w.view_mut().deep_search_restart_if_active()
+                } else {
+                    None
+                };
+                if let Some(Outcome::StartDeepSearch { id, root, query, show_hidden }) = restart {
+                    self.start_deep_search(id, root, query, show_hidden);
                 }
                 let _ = crate::storage::save_config(&self.config);
             }

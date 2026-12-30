@@ -17,6 +17,7 @@ pub enum MenuKind {
     Item,
     Canvas,
     Bookmark,
+    SearchResult,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,10 @@ pub enum MenuAction {
     BookmarkMoveUp,
     BookmarkMoveDown,
     BookmarkRemove,
+    SearchOpen,
+    SearchRevealInFolder,
+    SearchOpenNewTab,
+    SearchCopyPath,
     MoreOptions,
 }
 
@@ -63,9 +68,18 @@ impl MenuAction {
             Self::OpenExplorer => FileCommand::OpenInExplorer,
             Self::NewFolder => FileCommand::NewFolder,
             Self::Refresh => FileCommand::Refresh,
-            Self::PinToSidebar | Self::UnpinFromSidebar | Self::BookmarkOpen | Self::BookmarkOpenNewTab | Self::BookmarkMoveUp | Self::BookmarkMoveDown | Self::BookmarkRemove | Self::MoreOptions => {
-                return None
-            }
+            Self::PinToSidebar
+            | Self::UnpinFromSidebar
+            | Self::BookmarkOpen
+            | Self::BookmarkOpenNewTab
+            | Self::BookmarkMoveUp
+            | Self::BookmarkMoveDown
+            | Self::BookmarkRemove
+            | Self::SearchOpen
+            | Self::SearchRevealInFolder
+            | Self::SearchOpenNewTab
+            | Self::SearchCopyPath
+            | Self::MoreOptions => return None,
         })
     }
 }
@@ -139,6 +153,12 @@ pub fn entries_for(kind: MenuKind, ctx: MenuContext) -> Vec<MenuEntry> {
             entry(MenuAction::BookmarkMoveUp, tr("Move up"), "", ctx.can_move_up, true),
             entry(MenuAction::BookmarkMoveDown, tr("Move down"), "", ctx.can_move_down, false),
             entry(MenuAction::BookmarkRemove, tr("Remove bookmark"), "", true, true),
+        ],
+        MenuKind::SearchResult => vec![
+            entry(MenuAction::SearchOpen, tr("Open"), "Enter", true, false),
+            entry(MenuAction::SearchRevealInFolder, tr("Reveal in folder"), "", true, false),
+            entry(MenuAction::SearchOpenNewTab, tr("Open in new tab"), "", true, false),
+            entry(MenuAction::SearchCopyPath, tr("Copy path"), "Ctrl+Shift+C", true, true),
         ],
     }
 }

@@ -53,6 +53,8 @@ pub enum Msg {
     TransferDone { id: u64, result: Result<(smooth_platform::fastcopy::TransferReceipt, Option<crate::history::HistoryRecord>), String> },
     DndHover(Option<PathBuf>),
     DndDrop { destination: PathBuf, sources: Vec<PathBuf>, mode: smooth_platform::fastcopy::TransferMode },
+    SearchBatch { window: u64, id: u64, batch: smooth_platform::search::SearchBatch },
+    SearchDone { window: u64, id: u64, done: smooth_platform::search::SearchDone },
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -197,5 +199,16 @@ pub fn files_places(link: &Link, window: u64) {
     let link = link.clone();
     util::thread("files-places", move || {
         link.send(Msg::Places { window, places: folder::places() });
+    });
+}
+
+pub fn files_search(link: &Link, window: u64, id: u64, opts: smooth_platform::search::SearchOptions, cancel: Arc<std::sync::atomic::AtomicBool>) {
+    let link = link.clone();
+    util::thread("files-search", move || {
+        let batch_link = link.clone();
+        let done = smooth_platform::search::search_recursive(&opts, &cancel, move |batch| {
+            batch_link.send(Msg::SearchBatch { window, id, batch });
+        });
+        link.send(Msg::SearchDone { window, id, done });
     });
 }
