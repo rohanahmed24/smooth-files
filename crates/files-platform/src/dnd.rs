@@ -12,10 +12,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, BOOL, HRESULT, PCWSTR};
+use windows::core::{implement, BOOL, HRESULT};
 use windows::Win32::Foundation::{GlobalFree, HWND, POINTL};
 use windows::Win32::System::Com::{IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
-use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT,
@@ -63,9 +62,10 @@ fn modifiers_from_keys(keys: MODIFIERKEYS_FLAGS) -> (bool, bool) {
     (bits & MK_CONTROL_BIT != 0, bits & MK_SHIFT_BIT != 0)
 }
 
-/// Mask the source's allowed effects to the two effects this target understands. External
-/// moves are only acknowledged after the Performed DropEffect handshake succeeds (see
-/// `mark_move_performed`), which tells a supporting OLE source not to delete the originals.
+/// Mask the source's allowed effects to the two effects this target understands. The effect
+/// returned during DragEnter/DragOver is the negotiated cursor effect; it is not a promise that
+/// an external target-owned transfer has completed. External Moves are queued as Move work and
+/// answered with DROPEFFECT_NONE at Drop so the source never deletes the originals first.
 pub fn allowed_for_source(allowed: u32, _internal: bool) -> u32 {
     allowed & (DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)
 }
@@ -76,11 +76,6 @@ fn hresult_err(hr: HRESULT) -> windows::core::Error {
 
 fn format_accepts(format: &FORMATETC) -> bool {
     format.cfFormat == CF_HDROP.0 && format.dwAspect == DVASPECT_CONTENT.0 && format.lindex == -1 && format.tymed == TYMED_HGLOBAL.0 as u32
-}
-
-fn performed_drop_effect_format() -> u16 {
-    let wide: Vec<u16> = "Performed DropEffect".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) as u16 }
 }
 
 fn hdrop_format() -> FORMATETC {
@@ -230,12 +225,11 @@ fn is_reparse_attr(meta: &std::fs::Metadata) -> bool {
 #[implement(IDataObject)]
 struct HdropData {
     bytes: Vec<u8>,
-    accept_performed: bool,
 }
 
 pub fn hdrop_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
     let bytes = encode_paths(paths).ok_or_else(|| "Nothing to drag".to_string())?;
-    let object: IDataObject = HdropData { bytes, accept_performed: true }.into();
+    let object: IDataObject = HdropData { bytes }.into();
     Ok(object)
 }
 
@@ -316,12 +310,7 @@ impl IDataObject_Impl for HdropData_Impl {
         if pformatetc.is_null() || pmedium.is_null() {
             return Err(hresult_err(E_INVALIDARG));
         }
-        let format = unsafe { &*pformatetc };
-        if self.accept_performed && format.cfFormat == performed_drop_effect_format() {
-            Ok(())
-        } else {
-            Err(hresult_err(E_NOTIMPL))
-        }
+        Err(hresult_err(E_NOTIMPL))
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
@@ -397,19 +386,6 @@ pub fn drag_files(paths: &[PathBuf]) -> Result<DROPEFFECT, String> {
         return Err(format!("Drag-and-drop failed: {}", windows::core::Error::from_hresult(hr).message()));
     }
     Ok(effect)
-}
-
-/// Windows optimized-move handshake: tell a supporting OLE source that the move has been
-/// accepted by this target so the source must not perform its own delete of the originals.
-/// The actual transfer still runs asynchronously through fastcopy; if the source rejects the
-/// format, the caller downgrades to Copy before acknowledging the drop.
-fn mark_move_performed(object: &IDataObject) -> bool {
-    let Ok(medium) = medium_from_bytes(&DROPEFFECT_MOVE.0.to_le_bytes()) else {
-        return false;
-    };
-    let guard = MediumGuard(medium);
-    let format = FORMATETC { cfFormat: performed_drop_effect_format(), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-    unsafe { object.SetData(&format, &guard.0, false) }.is_ok()
 }
 
 /// Read CF_HDROP from an arbitrary IDataObject without taking ownership of the medium past the
@@ -537,19 +513,17 @@ impl DropTarget {
         let allowed = allowed_for_source(allowed, internal_drag_active());
         let (effect, hit, mode, valid) = self.resolve(x, y, allowed, &paths, keys);
         self.set_highlight(None);
-        let mut effect = effect;
+        let mut result = DROPEFFECT_NONE;
         if valid {
-            if let (Some(hit), Some(mut mode)) = (hit, mode) {
-                if !internal_drag_active() && mode == DropMode::Move && !mark_move_performed(object) {
-                    if allowed & DROPEFFECT_COPY.0 != 0 {
-                        mode = DropMode::Copy;
-                        effect = DROPEFFECT_COPY;
-                    } else {
-                        effect = DROPEFFECT_NONE;
-                    }
-                }
-                if effect != DROPEFFECT_NONE && !self.sink.dropped(&hit, paths, mode) {
-                    effect = DROPEFFECT_NONE;
+            if let (Some(hit), Some(mode)) = (hit, mode) {
+                if self.sink.dropped(&hit, paths, mode) {
+                    // A target-owned external Move is now queued in Smooth Files. Returning
+                    // DROPEFFECT_NONE (and never setting Performed DropEffect to MOVE) is
+                    // conservative: the OLE source must not delete originals before our
+                    // asynchronous operation actually succeeds. Internal drags use our own data
+                    // object and never derive deletion from the returned effect, so they keep
+                    // the negotiated Move result for accurate feedback.
+                    result = if mode == DropMode::Move && !internal_drag_active() { DROPEFFECT_NONE } else { effect };
                 }
             }
         }
@@ -557,7 +531,7 @@ impl DropTarget {
             state.paths.clear();
             state.allowed = 0;
         }
-        effect
+        result
     }
 
     fn leave(&self) -> windows::core::Result<()> {
@@ -742,6 +716,7 @@ mod tests {
     struct MockSink {
         hit: Option<DropTargetHit>,
         events: Mutex<Vec<String>>,
+        accept: bool,
     }
     impl DropSink for MockSink {
         fn hit_test(&self, _x: i32, _y: i32) -> Option<DropTargetHit> {
@@ -752,48 +727,204 @@ mod tests {
         }
         fn dropped(&self, _hit: &DropTargetHit, paths: Vec<PathBuf>, mode: DropMode) -> bool {
             self.events.lock().unwrap().push(format!("drop:{}:{:?}", paths.len(), mode));
-            true
+            self.accept
         }
     }
 
-    #[test]
-    fn drop_target_validates_enters_leaves_and_drops_through_cf_hdrop() {
+    #[implement(IDataObject)]
+    struct RecordingExternalData {
+        bytes: Vec<u8>,
+        set_data_calls: Arc<Mutex<Vec<u16>>>,
+    }
+
+    impl IDataObject_Impl for RecordingExternalData_Impl {
+        fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            if pformatetcin.is_null() {
+                return Err(hresult_err(E_INVALIDARG));
+            }
+            let format = unsafe { &*pformatetcin };
+            if !format_accepts(format) {
+                return Err(hresult_err(DV_E_FORMATETC));
+            }
+            medium_from_bytes(&self.bytes)
+        }
+
+        fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(hresult_err(E_NOTIMPL))
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            if pformatetc.is_null() {
+                return E_INVALIDARG;
+            }
+            if format_accepts(unsafe { &*pformatetc }) {
+                HRESULT(0)
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+
+        fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, _pformatetcout: *mut FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        fn SetData(&self, pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: BOOL) -> windows::core::Result<()> {
+            if pformatetc.is_null() {
+                return Err(hresult_err(E_INVALIDARG));
+            }
+            // Deliberately accept and record every SetData: a regression that sends
+            // Performed DropEffect = MOVE must be observable at the COM boundary.
+            self.set_data_calls.lock().unwrap().push(unsafe { &*pformatetc }.cfFormat);
+            Ok(())
+        }
+
+        fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            if dwdirection != DATADIR_GET {
+                return Err(hresult_err(E_INVALIDARG));
+            }
+            unsafe { SHCreateStdEnumFmtEtc(&[hdrop_format()]) }
+        }
+
+        fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: windows::core::Ref<IAdviseSink>) -> windows::core::Result<u32> {
+            Err(hresult_err(E_NOTIMPL))
+        }
+
+        fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+            Err(hresult_err(E_NOTIMPL))
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(hresult_err(E_NOTIMPL))
+        }
+    }
+
+    fn drop_fixture() -> (PathBuf, PathBuf, PathBuf) {
         let t = fixture();
         let target_dir = t.join("target");
         std::fs::create_dir_all(&target_dir).unwrap();
         let src = t.join("payload.txt");
         std::fs::write(&src, b"x").unwrap();
-        let sink = Arc::new(MockSink { hit: Some(DropTargetHit { folder: target_dir.clone() }), events: Mutex::new(Vec::new()) });
+        (t, src, target_dir)
+    }
+
+    fn recording_data(src: &Path) -> (IDataObject, Arc<Mutex<Vec<u16>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let bytes = encode_paths(std::slice::from_ref(&src.to_path_buf())).unwrap();
+        let data: IDataObject = RecordingExternalData { bytes, set_data_calls: calls.clone() }.into();
+        (data, calls)
+    }
+
+    fn mock_sink(target_dir: &Path, accept: bool) -> Arc<MockSink> {
+        Arc::new(MockSink { hit: Some(DropTargetHit { folder: target_dir.to_path_buf() }), events: Mutex::new(Vec::new()), accept })
+    }
+
+    #[test]
+    fn drop_target_validates_enters_leaves_and_drops_through_cf_hdrop() {
+        let (t, src, target_dir) = drop_fixture();
+        let sink = mock_sink(&target_dir, true);
         let target = DropTarget::new(sink.clone());
         let data = hdrop_object(std::slice::from_ref(&src)).unwrap();
         let keys = MODIFIERKEYS_FLAGS(0);
         let effect = target.enter(&data, DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0), keys, 10, 10);
-        assert_eq!(effect, DROPEFFECT_MOVE, "same-volume default with a source accepting Performed DropEffect");
+        assert_eq!(effect, DROPEFFECT_MOVE, "same-volume cursor negotiation still shows Move");
         assert_eq!(target.over(10, 10, keys), effect);
-        let pt = POINTL { x: 10, y: 10 };
-        let drop_effect = target.drop_now(&data, keys, pt.x, pt.y);
-        assert_eq!(drop_effect, DROPEFFECT_MOVE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_NONE, "external target-owned Move must not signal source deletion");
         let events = sink.events.lock().unwrap();
         assert!(events.iter().any(|e| e == "drop:1:Move"), "events: {events:?}");
         let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
-    fn source_rejecting_performed_drop_effect_is_downgraded_to_copy() {
-        let t = fixture();
-        let target_dir = t.join("target");
-        std::fs::create_dir_all(&target_dir).unwrap();
-        let src = t.join("payload.txt");
-        std::fs::write(&src, b"x").unwrap();
-        let sink = Arc::new(MockSink { hit: Some(DropTargetHit { folder: target_dir.clone() }), events: Mutex::new(Vec::new()) });
+    fn external_move_queues_move_returns_none_and_never_sets_performed_effect() {
+        let (t, src, target_dir) = drop_fixture();
+        let sink = mock_sink(&target_dir, true);
         let target = DropTarget::new(sink.clone());
-        let bytes = encode_paths(std::slice::from_ref(&src)).unwrap();
-        let data: IDataObject = HdropData { bytes, accept_performed: false }.into();
+        let (data, calls) = recording_data(&src);
         let keys = MODIFIERKEYS_FLAGS(0);
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
         assert_eq!(target.enter(&data, allowed, keys, 10, 10), DROPEFFECT_MOVE);
+        assert_eq!(target.over(10, 10, keys), DROPEFFECT_MOVE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_NONE);
+        assert!(sink.events.lock().unwrap().iter().any(|e| e == "drop:1:Move"));
+        assert!(calls.lock().unwrap().is_empty(), "no Performed DropEffect notification may be sent before completion");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn external_shift_move_still_queues_move_and_returns_none() {
+        let (t, src, target_dir) = drop_fixture();
+        let sink = mock_sink(&target_dir, true);
+        let target = DropTarget::new(sink.clone());
+        let (data, calls) = recording_data(&src);
+        let keys = MODIFIERKEYS_FLAGS(MK_SHIFT_BIT);
+        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert_eq!(target.enter(&data, allowed, keys, 10, 10), DROPEFFECT_MOVE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_NONE);
+        assert!(sink.events.lock().unwrap().iter().any(|e| e == "drop:1:Move"));
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn external_ctrl_forces_copy_and_returns_copy() {
+        let (t, src, target_dir) = drop_fixture();
+        let sink = mock_sink(&target_dir, true);
+        let target = DropTarget::new(sink.clone());
+        let (data, calls) = recording_data(&src);
+        let keys = MODIFIERKEYS_FLAGS(MK_CONTROL_BIT);
+        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert_eq!(target.enter(&data, allowed, keys, 10, 10), DROPEFFECT_COPY);
         assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_COPY);
         assert!(sink.events.lock().unwrap().iter().any(|e| e == "drop:1:Copy"));
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn internal_move_reports_move_because_our_source_never_deletes_from_the_effect() {
+        let (t, src, target_dir) = drop_fixture();
+        let sink = mock_sink(&target_dir, true);
+        let target = DropTarget::new(sink.clone());
+        let data = hdrop_object(std::slice::from_ref(&src)).unwrap();
+        let keys = MODIFIERKEYS_FLAGS(0);
+        let _guard = InternalDragGuard::enter();
+        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert_eq!(target.enter(&data, allowed, keys, 10, 10), DROPEFFECT_MOVE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_MOVE);
+        assert!(sink.events.lock().unwrap().iter().any(|e| e == "drop:1:Move"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn rejected_or_invalid_external_drops_return_none_without_dispatch() {
+        let (t, src, target_dir) = drop_fixture();
+        let rejecting = mock_sink(&target_dir, false);
+        let target = DropTarget::new(rejecting.clone());
+        let (data, calls) = recording_data(&src);
+        let keys = MODIFIERKEYS_FLAGS(0);
+        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert_eq!(target.enter(&data, allowed, keys, 10, 10), DROPEFFECT_MOVE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_NONE);
+        assert!(rejecting.events.lock().unwrap().iter().any(|e| e.starts_with("drop:")));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let unsupported = mock_sink(&target_dir, true);
+        let target = DropTarget::new(unsupported.clone());
+        assert_eq!(target.enter(&data, DROPEFFECT(0), keys, 10, 10), DROPEFFECT_NONE);
+        assert_eq!(target.drop_now(&data, keys, 10, 10), DROPEFFECT_NONE);
+        assert!(!unsupported.events.lock().unwrap().iter().any(|e| e.starts_with("drop:")));
+
+        let folder = t.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let self_sink = mock_sink(&folder, true);
+        let target = DropTarget::new(self_sink.clone());
+        let self_bytes = encode_paths(std::slice::from_ref(&folder)).unwrap();
+        let self_calls = Arc::new(Mutex::new(Vec::new()));
+        let self_data: IDataObject = RecordingExternalData { bytes: self_bytes, set_data_calls: self_calls.clone() }.into();
+        assert_eq!(target.enter(&self_data, allowed, keys, 10, 10), DROPEFFECT_NONE);
+        assert_eq!(target.drop_now(&self_data, keys, 10, 10), DROPEFFECT_NONE);
+        assert!(!self_sink.events.lock().unwrap().iter().any(|e| e.starts_with("drop:")));
+        assert!(self_calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&t);
     }
 }

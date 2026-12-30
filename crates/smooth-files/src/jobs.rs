@@ -19,10 +19,18 @@ impl Link {
     }
 
     pub fn send(&self, msg: Msg) {
+        let _ = self.try_send(msg);
+    }
+
+    /// Queue a message and wake the host. Returns false if the receiver is gone.
+    pub fn try_send(&self, msg: Msg) -> bool {
         if self.tx.send(msg).is_ok() {
             unsafe {
                 let _ = PostMessageW(Some(util::hwnd(self.host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
             }
+            true
+        } else {
+            false
         }
     }
 

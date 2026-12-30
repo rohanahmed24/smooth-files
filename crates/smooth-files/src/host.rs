@@ -51,10 +51,8 @@ struct HostDropSink {
 }
 
 impl HostDropSink {
-    fn send(&self, msg: Msg) {
-        if let Ok(link) = self.link.lock() {
-            link.send(msg);
-        }
+    fn send(&self, msg: Msg) -> bool {
+        self.link.lock().map(|link| link.try_send(msg)).unwrap_or(false)
     }
 }
 
@@ -65,12 +63,11 @@ impl dnd::DropSink for HostDropSink {
     }
 
     fn highlight(&self, hit: Option<&dnd::DropTargetHit>) {
-        self.send(Msg::DndHover(hit.map(|h| h.folder.clone())));
+        let _ = self.send(Msg::DndHover(hit.map(|h| h.folder.clone())));
     }
 
     fn dropped(&self, hit: &dnd::DropTargetHit, paths: Vec<PathBuf>, mode: dnd::DropMode) -> bool {
-        self.send(Msg::DndDrop { destination: hit.folder.clone(), sources: paths, mode: mode.transfer() });
-        true
+        self.send(Msg::DndDrop { destination: hit.folder.clone(), sources: paths, mode: mode.transfer() })
     }
 }
 
