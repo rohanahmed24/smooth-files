@@ -215,7 +215,7 @@ fn volume_serial(path: &Path) -> Option<u32> {
     Some(serial)
 }
 
-fn same_volume(a: &Path, b: &Path) -> bool {
+pub fn same_volume(a: &Path, b: &Path) -> bool {
     matches!((volume_serial(a), volume_serial(b)), (Some(x), Some(y)) if x == y)
 }
 

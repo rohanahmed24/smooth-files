@@ -7,20 +7,72 @@ use crate::state::State;
 use crate::transfer::ConflictAnswer;
 use crate::transfer_ui::TransferKind;
 use smooth_compose::gfx::Gfx;
-use smooth_platform::{clipboard, fastcopy, fileops, util};
+use smooth_platform::{clipboard, dnd, fastcopy, fileops, shell_menu, util};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::history::{Direction, HistoryRecord, HistoryStore};
+
+#[derive(Default)]
+struct DropLayout {
+    hwnd: isize,
+    zones: Vec<crate::files_view::DropZone>,
+}
+
+impl DropLayout {
+    fn hit(&self, screen_x: i32, screen_y: i32) -> Option<PathBuf> {
+        if self.hwnd == 0 || self.zones.is_empty() {
+            return None;
+        }
+        let hwnd = util::hwnd(self.hwnd);
+        let mut point = POINT { x: screen_x, y: screen_y };
+        if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+            return None;
+        }
+        let dpi = (unsafe { GetDpiForWindow(hwnd) }.max(96)) as f32 / 96.0;
+        let x = point.x as f32 / dpi;
+        let y = point.y as f32 / dpi;
+        self.zones.iter().find(|zone| zone.contains(x, y)).map(|zone| zone.folder.clone())
+    }
+}
+
+struct HostDropSink {
+    layout: Arc<Mutex<DropLayout>>,
+    link: Mutex<Link>,
+}
+
+impl HostDropSink {
+    fn send(&self, msg: Msg) {
+        if let Ok(link) = self.link.lock() {
+            link.send(msg);
+        }
+    }
+}
+
+impl dnd::DropSink for HostDropSink {
+    fn hit_test(&self, screen_x: i32, screen_y: i32) -> Option<dnd::DropTargetHit> {
+        let folder = self.layout.lock().ok()?.hit(screen_x, screen_y)?;
+        Some(dnd::DropTargetHit { folder })
+    }
+
+    fn highlight(&self, hit: Option<&dnd::DropTargetHit>) {
+        self.send(Msg::DndHover(hit.map(|h| h.folder.clone())));
+    }
+
+    fn dropped(&self, hit: &dnd::DropTargetHit, paths: Vec<PathBuf>, mode: dnd::DropMode) -> bool {
+        self.send(Msg::DndDrop { destination: hit.folder.clone(), sources: paths, mode: mode.transfer() });
+        true
+    }
+}
 
 struct PendingHistory {
     id: u64,
@@ -60,6 +112,16 @@ pub struct Host {
     background: bool,
     daemon_hwnd: isize,
     daemon_hook: Option<HHOOK>,
+    drop_layout: Arc<Mutex<DropLayout>>,
+    drop_registration: Option<dnd::DropRegistration>,
+    drag_origin: Option<(i32, i32, Vec<PathBuf>)>,
+    ole: Option<dnd::OleGuard>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.drop_registration.take();
+    }
 }
 
 const TRANSFER_TIMER_ID: usize = 0x5346;
@@ -82,6 +144,7 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let ole = dnd::ole_initialize().ok();
     let host_hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Smooth Files host"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)? };
     let (tx, rx) = channel();
     let link = Link::new(host_hwnd.0 as isize, tx);
@@ -116,6 +179,10 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         background,
         daemon_hwnd: 0,
         daemon_hook: None,
+        drop_layout: Arc::new(Mutex::new(DropLayout::default())),
+        drop_registration: None,
+        drag_origin: None,
+        ole,
     };
     if background {
         let daemon = crate::background::create_daemon()?;
@@ -134,6 +201,7 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         host.open(folder)?;
     }
     host.pump(rx)?;
+    let _ = host.drop_registration.take();
     if let Some(mut w) = host.files.take() {
         w.close();
     }
@@ -144,6 +212,7 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         let _ = unsafe { DestroyWindow(HWND(host.daemon_hwnd as *mut _)) };
     }
     let _ = unsafe { DestroyWindow(host_hwnd) };
+    host.ole = None;
     host.gfx.trim();
     util::give_back();
     Ok(())
@@ -156,6 +225,7 @@ impl Host {
         self.history = HistoryStore::new();
         self.history_window = 0;
         self.history_pending = None;
+        self.register_drop_target();
         Ok(())
     }
 
@@ -165,7 +235,58 @@ impl Host {
         self.history = HistoryStore::new();
         self.history_window = 0;
         self.history_pending = None;
+        self.register_drop_target();
         Ok(())
+    }
+
+    fn register_drop_target(&mut self) {
+        self.drop_registration = None;
+        let Some(w) = self.files.as_ref() else { return };
+        if self.ole.is_none() || w.hwnd() == 0 {
+            return;
+        }
+        let sink = Arc::new(HostDropSink { layout: self.drop_layout.clone(), link: Mutex::new(self.link.clone()) });
+        if let Ok(registration) = dnd::register_drop_target(util::hwnd(w.hwnd()), sink) {
+            self.drop_registration = Some(registration);
+        }
+    }
+
+    fn sync_drop_layout(&mut self) {
+        let Some(w) = self.files.as_ref() else { return };
+        if w.hwnd() == 0 {
+            return;
+        }
+        let (lw, lh) = w.logical_size();
+        let zones = w.view().drop_zones(lw, lh);
+        if let Ok(mut layout) = self.drop_layout.lock() {
+            layout.hwnd = w.hwnd();
+            layout.zones = zones;
+        }
+    }
+
+    fn dnd_drop(&mut self, destination: PathBuf, sources: Vec<PathBuf>, mode: fastcopy::TransferMode) {
+        if let Some(w) = self.files.as_mut() {
+            if w.view_mut().set_drop_highlight(None) {
+                let _ = w.repaint(&self.st);
+            }
+        }
+        let drop_mode = match mode {
+            fastcopy::TransferMode::Copy => dnd::DropMode::Copy,
+            fastcopy::TransferMode::Move => dnd::DropMode::Move,
+        };
+        if let Err(reject) = dnd::validate_drop(&sources, &destination, drop_mode) {
+            let key = match reject {
+                dnd::DropReject::IntoSelf => "Cannot move a folder into itself",
+                dnd::DropReject::SameParentMove => "Cannot move an item to its current folder",
+                dnd::DropReject::MissingSource | dnd::DropReject::MissingTarget | dnd::DropReject::InvalidPath => "Destination is not available",
+            };
+            if let Some(w) = self.files.as_mut() {
+                let now = self.clock.elapsed().as_millis() as u64;
+                w.view_mut().show_toast(smooth_core::i18n::tr(key).to_string(), now);
+            }
+            return;
+        }
+        let _ = self.files_transfer_submit(mode, sources, destination);
     }
 
     fn background_hotkey(&mut self) {
@@ -239,6 +360,7 @@ impl Host {
                 let Some((h, e)) = crate::files_window::next_event() else { break };
                 self.on_event(h, e);
             }
+            self.sync_drop_layout();
             if self.quitting {
                 break;
             }
@@ -293,6 +415,14 @@ impl Host {
                 Msg::TransferProgress { id, progress } => self.transfer_progress(id, progress),
                 Msg::TransferDone { id, result } => self.transfer_done(id, result),
                 Msg::TransferConflict { id, conflict, src_modified, dst_modified, reply } => self.transfer_conflict(id, conflict, src_modified, dst_modified, reply),
+                Msg::DndHover(folder) => {
+                    if let Some(w) = self.files.as_mut() {
+                        if w.view_mut().set_drop_highlight(folder) {
+                            let _ = w.repaint(&self.st);
+                        }
+                    }
+                }
+                Msg::DndDrop { destination, sources, mode } => self.dnd_drop(destination, sources, mode),
             }
             if self.quitting {
                 break;
@@ -403,13 +533,42 @@ impl Host {
                     self.sync_files_cut();
                 }
             }
-            E::Release(..) => {}
+            E::Release(..) => {
+                self.drag_origin = None;
+            }
             E::BackgroundHotkey | E::BackgroundQuit => {}
             E::ClipboardChanged => {
                 self.refresh_clipboard_capability();
                 self.sync_files_cut();
             }
             E::Move(x, y) => {
+                if self.drag_origin.is_some() && !crate::win::held(VK_LBUTTON) {
+                    self.drag_origin = None;
+                }
+                if let Some((ox, oy, paths)) = self.drag_origin.as_ref() {
+                    let threshold_x = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
+                    let threshold_y = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(1);
+                    if (x - *ox).abs() >= threshold_x || (y - *oy).abs() >= threshold_y {
+                        let paths = paths.clone();
+                        self.drag_origin = None;
+                        let _ = unsafe { ReleaseCapture() };
+                        match dnd::drag_files(&paths) {
+                            Ok(_) => {
+                                if let Some(w) = self.files.as_mut() {
+                                    w.refresh();
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(w) = self.files.as_mut() {
+                                    let now = self.clock.elapsed().as_millis() as u64;
+                                    let text = smooth_core::i18n::tr("Drop failed: {}").replace("{}", &error);
+                                    w.view_mut().show_toast(text, now);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Some(w) = self.files.as_mut() {
                     let s = w.scale();
                     if w.view_mut().hover_at(x as f32 / s, y as f32 / s) {
@@ -419,27 +578,39 @@ impl Host {
             }
             E::Press(button, x, y) => {
                 self.refresh_clipboard_capability();
+                let mut pre_drag = None;
                 let outcome = {
                     let Some(w) = self.files.as_mut() else { return };
                     let engine = &self.gfx.shared;
                     let (lw, lh) = w.logical_size();
                     let s = w.scale();
+                    let lx = x as f32 / s;
+                    let ly = y as f32 / s;
+                    if button == PointerButton::Left {
+                        // Capture the complete selection before press() collapses multi-selection on a
+                        // selected row, so dragging any selected member moves the whole selection.
+                        pre_drag = w.view().drag_candidates(lx, ly, lw, lh);
+                    }
                     w.view_mut().press(
-                        crate::files_view::Pointer {
-                            x: x as f32 / s,
-                            y: y as f32 / s,
-                            w: lw,
-                            h: lh,
-                            right: button == PointerButton::Right,
-                            ctrl: crate::win::held(VK_CONTROL),
-                            shift: crate::win::held(VK_SHIFT),
-                        },
+                        crate::files_view::Pointer { x: lx, y: ly, w: lw, h: lh, right: button == PointerButton::Right, ctrl: crate::win::held(VK_CONTROL), shift: crate::win::held(VK_SHIFT) },
                         engine,
                     )
                 };
                 self.files_outcome(outcome);
                 if let Some(w) = self.files.as_mut() {
                     let _ = w.repaint(&self.st);
+                }
+                self.drag_origin = None;
+                if button == PointerButton::Left {
+                    if let Some(paths) = pre_drag {
+                        self.drag_origin = Some((x, y, paths));
+                    } else if let Some(w) = self.files.as_ref() {
+                        let (lw, lh) = w.logical_size();
+                        let s = w.scale();
+                        if let Some(paths) = w.view().drag_candidates(x as f32 / s, y as f32 / s, lw, lh) {
+                            self.drag_origin = Some((x, y, paths));
+                        }
+                    }
                 }
             }
             E::DoubleClick(button, x, y) => {
@@ -453,6 +624,7 @@ impl Host {
                     w.view_mut().double_click(x as f32 / s, y as f32 / s, lw, lh)
                 };
                 self.files_outcome(outcome);
+                self.drag_origin = None;
                 if let Some(w) = self.files.as_mut() {
                     let _ = w.repaint(&self.st);
                 }
@@ -491,6 +663,35 @@ impl Host {
         }
     }
 
+    fn files_shell_menu(&mut self, paths: Vec<PathBuf>, folder: PathBuf, x: f32, y: f32) {
+        let Some((raw_hwnd, scale)) = self.files.as_ref().map(|w| (w.hwnd(), w.scale())) else {
+            return;
+        };
+        if raw_hwnd == 0 {
+            return;
+        }
+        let hwnd = util::hwnd(raw_hwnd);
+        let mut point = POINT { x: (x * scale).round() as i32, y: (y * scale).round() as i32 };
+        if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+            let _ = unsafe { GetCursorPos(&mut point) };
+        }
+        match shell_menu::show_shell_menu(hwnd, &paths, &folder, point.x, point.y) {
+            Ok(shell_menu::ShellMenuOutcome::Invoked(_)) => {
+                if let Some(w) = self.files.as_mut() {
+                    w.refresh();
+                }
+            }
+            Ok(shell_menu::ShellMenuOutcome::Cancelled) => {}
+            Err(error) => {
+                if let Some(w) = self.files.as_mut() {
+                    let text = smooth_core::i18n::tr("Shell menu failed: {}").replace("{}", &error);
+                    let now = self.clock.elapsed().as_millis() as u64;
+                    w.view_mut().show_toast(text, now);
+                }
+            }
+        }
+    }
+
     fn files_outcome(&mut self, outcome: Outcome) {
         let clip_owner = self.files.as_ref().map(|w| w.hwnd()).filter(|&h| h != 0).unwrap_or(0);
         match outcome {
@@ -520,6 +721,7 @@ impl Host {
             Outcome::OpenTerminal(path) => util::thread("files-terminal", move || {
                 let _ = util::open_terminal(&path);
             }),
+            Outcome::ShellMenu { paths, folder, x, y } => self.files_shell_menu(paths, folder, x, y),
             Outcome::CopyFiles(paths) => {
                 if clipboard::write_files(clip_owner, &paths, smooth_core::files::DropEffect::Copy).is_some() {
                     self.files_cut = None;

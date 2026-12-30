@@ -33,6 +33,7 @@ pub enum MenuAction {
     NewFolder,
     Refresh,
     OpenExplorer,
+    MoreOptions,
 }
 
 impl MenuAction {
@@ -54,6 +55,7 @@ impl MenuAction {
             Self::OpenExplorer => FileCommand::OpenInExplorer,
             Self::NewFolder => FileCommand::NewFolder,
             Self::Refresh => FileCommand::Refresh,
+            Self::MoreOptions => return None,
         })
     }
 }
@@ -86,6 +88,7 @@ pub fn entries(kind: MenuKind, selected: usize, clipboard_has_files: bool) -> Ve
             entry(MenuAction::CopyPath, tr("Copy path"), "Ctrl+Shift+C", selected > 0, true),
             entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, false),
             entry(MenuAction::RevealExplorer, tr("Reveal in Explorer"), "", true, false),
+            entry(MenuAction::MoreOptions, tr("More options"), "", selected > 0, true),
         ],
         MenuKind::Canvas => vec![
             entry(MenuAction::Paste, tr("Paste"), "Ctrl+V", clipboard_has_files, false),
@@ -93,6 +96,7 @@ pub fn entries(kind: MenuKind, selected: usize, clipboard_has_files: bool) -> Ve
             entry(MenuAction::Refresh, tr("Refresh"), "F5", true, false),
             entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, true),
             entry(MenuAction::OpenExplorer, tr("Open in Explorer"), "", true, false),
+            entry(MenuAction::MoreOptions, tr("More options"), "", true, true),
         ],
     }
 }
@@ -187,8 +191,10 @@ mod tests {
     fn item_enablement_matrix() {
         set_lang_english();
         let none = entries(MenuKind::Item, 0, false);
-        assert_eq!(none.len(), 10);
+        assert_eq!(none.len(), 11);
         assert!(none.iter().all(|e| !e.enabled || matches!(e.action, MenuAction::OpenTerminal | MenuAction::RevealExplorer)));
+        let canvas_none = entries(MenuKind::Canvas, 0, false);
+        assert!(canvas_none.last().unwrap().action == MenuAction::MoreOptions && canvas_none.last().unwrap().separator_before);
         let one = entries(MenuKind::Item, 1, false);
         assert!(one.iter().find(|e| e.action == MenuAction::Open).unwrap().enabled);
         assert!(one.iter().find(|e| e.action == MenuAction::Rename).unwrap().enabled);
@@ -206,7 +212,7 @@ mod tests {
     fn canvas_enablement_matrix() {
         set_lang_english();
         let no = entries(MenuKind::Canvas, 0, false);
-        assert_eq!(no.len(), 5);
+        assert_eq!(no.len(), 6);
         assert!(!no[0].enabled);
         assert!(!no[0].separator_before);
         assert!(no[3].separator_before);
@@ -237,20 +243,21 @@ mod tests {
         let l = layout(190.0, 140.0, 200.0, 150.0, &e);
         assert!(l.rect.x >= 0.0 && l.rect.w <= 200.0);
         assert!(l.rect.x + l.rect.w <= 200.0 + 0.01);
-        assert_eq!(l.items.len(), 5);
+        assert_eq!(l.items.len(), 6);
     }
 
     #[test]
     fn navigation_skips_disabled_entries_and_wraps() {
         set_lang_english();
         let e = entries(MenuKind::Item, 1, false);
-        // 0 Open, 1 Copy, 2 Cut, 3 Paste(disabled), 4 Rename, 5 Delete, 6 DeletePermanently, 7 CopyPath, 8 Terminal, 9 Reveal
+        // 0 Open, 1 Copy, 2 Cut, 3 Paste(disabled), 4 Rename, 5 Delete, 6 DeletePermanently, 7 CopyPath, 8 Terminal, 9 Reveal, 10 More options
         assert_eq!(first_enabled(&e), Some(0));
         assert_eq!(step(&e, 2, 1), Some(4));
         assert_eq!(step(&e, 4, -1), Some(2));
-        assert_eq!(step(&e, 9, 1), Some(0));
-        assert_eq!(step(&e, 0, -1), Some(9));
-        assert_eq!(last(&e), Some(9));
+        assert_eq!(step(&e, 10, 1), Some(0));
+        assert_eq!(step(&e, 0, -1), Some(10));
+        assert_eq!(last(&e), Some(10));
+        assert_eq!(entries(MenuKind::Item, 1, false).last().unwrap().action, MenuAction::MoreOptions);
         let all_off: Vec<MenuEntry> = vec![MenuEntry { action: MenuAction::Paste, label: "x", shortcut: "", enabled: false, separator_before: false }];
         assert_eq!(first_enabled(&all_off), None);
         assert_eq!(step(&all_off, 0, 1), None);

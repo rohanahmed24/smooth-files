@@ -18,4 +18,7 @@ pub type Post<T> = Arc<dyn Fn(T) + Send + Sync>;
 
 pub use windows::core::{Error, Result};
 
+pub mod dnd;
 pub mod undo;
+
+pub mod shell_menu;

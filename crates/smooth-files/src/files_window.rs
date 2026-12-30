@@ -135,6 +135,9 @@ fn dpi(h: HWND) -> u32 {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(result) = smooth_platform::shell_menu::forward_menu_message(m, w, l) {
+            return result;
+        }
         let x = (l.0 & 0xffff) as i16 as i32;
         let y = ((l.0 >> 16) & 0xffff) as i16 as i32;
         match m {

@@ -85,6 +85,20 @@ pub enum WorkspacePreview {
     Palette,
     TransferCard,
     ConflictSheet,
+    DndDropHighlight,
+}
+
+/// One drop target in logical client coordinates. Zones are ordered by priority.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropZone {
+    pub rect: (f32, f32, f32, f32),
+    pub folder: PathBuf,
+}
+
+impl DropZone {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.rect.0 && y >= self.rect.1 && x < self.rect.0 + self.rect.2 && y < self.rect.1 + self.rect.3
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +167,7 @@ pub enum Outcome {
     TransferDismiss,
     Undo,
     Redo,
+    ShellMenu { paths: Vec<PathBuf>, folder: PathBuf, x: f32, y: f32 },
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +190,7 @@ struct Menu {
     entries: Vec<MenuEntry>,
     layout: MenuLayout,
     focus: usize,
+    anchor: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +339,7 @@ pub struct FilesView {
     transfer: TransferUi,
     swallow_char: bool,
     toast: Option<Toast>,
+    drop_highlight: Option<PathBuf>,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -385,6 +402,7 @@ impl FilesView {
             transfer: TransferUi::default(),
             swallow_char: false,
             toast: None,
+            drop_highlight: None,
         }
     }
 
@@ -540,6 +558,83 @@ impl FilesView {
         view
     }
 
+    /// Set the drop-target accent and report whether the view needs repainting.
+    pub fn set_drop_highlight(&mut self, folder: Option<PathBuf>) -> bool {
+        if self.drop_highlight != folder {
+            self.drop_highlight = folder;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Owned, modal-aware hit-test snapshot for the OLE drop target. Logical coordinates.
+    pub fn drop_zones(&self, w: f32, h: f32) -> Vec<DropZone> {
+        if self.palette.is_some() || self.menu.is_some() || self.editor.is_some() || self.properties.is_some() || self.confirm_delete.is_some() || self.transfer.sheet.is_some() {
+            return Vec::new();
+        }
+        let mut zones = Vec::new();
+        for tab_box in self.tab_boxes(w) {
+            if let Some(tab) = self.workspace.active_pane().tabs.get(tab_box.index) {
+                zones.push(DropZone { rect: (tab_box.rect.x, tab_box.rect.y, tab_box.rect.w, tab_box.rect.h), folder: tab.path.clone() });
+            }
+        }
+        let sidebar = Self::sidebar_width(w);
+        let top = HEADER + TOOLBAR;
+        let rows_y = top + COLUMN;
+        if self.workspace.is_split() {
+            let area_x = sidebar;
+            let area_w = w - sidebar;
+            let area_h = h - STATUS - top;
+            if area_w >= 160.0 && area_h >= 100.0 {
+                let divider_x = area_x + area_w * 0.5;
+                let gap = 6.0;
+                let pane_w = (area_w * 0.5 - gap).max(0.0);
+                let left = (area_x, top, pane_w, area_h);
+                let right = (divider_x + gap, top, pane_w, area_h);
+                let split_rows_y = top + 52.0 + 26.0;
+                let available_rows = (((top + area_h - split_rows_y - 6.0).max(0.0)) / ROW_H).floor() as usize;
+                for (line, entry) in self.browser.entries().iter().take(available_rows).enumerate() {
+                    if entry.folder {
+                        zones.push(DropZone { rect: (left.0 + 7.0, split_rows_y + line as f32 * ROW_H + 1.0, (left.2 - 14.0).max(0.0), ROW_H - 2.0), folder: entry.path.clone() });
+                    }
+                }
+                for (line, entry) in self.split_entries.iter().take(available_rows).enumerate() {
+                    if entry.folder {
+                        zones.push(DropZone { rect: (right.0 + 7.0, split_rows_y + line as f32 * ROW_H + 1.0, (right.2 - 14.0).max(0.0), ROW_H - 2.0), folder: entry.path.clone() });
+                    }
+                }
+                zones.push(DropZone { rect: left, folder: self.browser.folder().to_path_buf() });
+                zones.push(DropZone { rect: right, folder: self.split_path.clone() });
+                return zones;
+            }
+        }
+        let rows = Self::rows_for(h);
+        let range = self.view_range(rows);
+        let visible = self.browser.visible_indices();
+        for (line, pos) in range.enumerate() {
+            let Some(&index) = visible.get(pos) else { continue };
+            let entry = &self.browser.entries()[index];
+            if entry.folder {
+                zones.push(DropZone { rect: (sidebar + 8.0, rows_y + line as f32 * ROW_H + 1.0, (w - sidebar - 16.0).max(0.0), ROW_H - 2.0), folder: entry.path.clone() });
+            }
+        }
+        zones.push(DropZone { rect: (sidebar, rows_y, (w - sidebar).max(0.0), (h - STATUS - rows_y).max(0.0)), folder: self.browser.folder().to_path_buf() });
+        zones
+    }
+
+    /// Selected paths when a pointer press landed on a selected browser row (excluding empty space
+    /// and chrome), for the drag threshold check in the host.
+    pub fn drag_candidates(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Vec<PathBuf>> {
+        if self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() || self.transfer.sheet.is_some() {
+            return None;
+        }
+        let rows = Self::rows_for(h);
+        let pos = self.row_position(x, y, w, h, rows)?;
+        let selected = self.browser.visible_indices().get(pos).is_some_and(|&index| self.browser.is_selected(index));
+        selected.then(|| self.selected_paths())
+    }
+
     /// Deterministic Phase-1 workspace scenes for the render harness and visual review.
     pub fn preview_workspace(&mut self, kind: WorkspacePreview, w: f32, h: f32) {
         self.viewport.set((w, h));
@@ -588,6 +683,10 @@ impl FilesView {
                 self.transfer = TransferUi::default();
                 self.transfer.now_ms = 5_000;
                 self.transfer.card = Some(crate::transfer_ui::preview_card());
+            }
+            WorkspacePreview::DndDropHighlight => {
+                self.drop_highlight = self.browser.entries().iter().find(|e| e.folder).map(|e| e.path.clone());
+                self.hover = None;
             }
             WorkspacePreview::ConflictSheet => {
                 self.transfer = crate::transfer_ui::preview_ui_conflict();
@@ -1291,7 +1390,7 @@ impl FilesView {
         let entries = context_menu::entries(kind, selected, self.clipboard_has_files);
         let layout = context_menu::layout(x, y, w, h, &entries);
         let focus = context_menu::first_enabled(&entries).unwrap_or(0);
-        self.menu = Some(Menu { kind, entries, layout, focus });
+        self.menu = Some(Menu { kind, entries, layout, focus, anchor: (x, y) });
         self.filter_focus = false;
         self.location_focus = false;
         self.location_text.clear();
@@ -1308,7 +1407,16 @@ impl FilesView {
             return Outcome::None;
         }
         let action = entry.action;
+        let kind = menu.kind;
+        let anchor = menu.anchor;
         self.menu = None;
+        if action == crate::context_menu::MenuAction::MoreOptions {
+            let (paths, folder) = match kind {
+                MenuKind::Item => (self.selected_paths(), self.browser.folder().to_path_buf()),
+                MenuKind::Canvas => (Vec::new(), self.browser.folder().to_path_buf()),
+            };
+            return Outcome::ShellMenu { paths, folder, x: anchor.0, y: anchor.1 };
+        }
         match action.command() {
             Some(command) => self.dispatch_command(command),
             None => Outcome::None,
@@ -2335,6 +2443,9 @@ impl FilesView {
         let rows_y = cy + COLUMN;
         let area = rect(sidebar, rows_y, w - sidebar, (h - STATUS - rows_y).max(0.0));
         p.fill(area, 0.0, skin.canvas);
+        if self.drop_highlight.as_deref() == Some(self.browser.folder()) {
+            p.stroke(rect(area.x + 2.0, area.y + 2.0, (area.w - 4.0).max(0.0), (area.h - 4.0).max(0.0)), 5.0, 1.5, pal.accent);
+        }
         p.clip(area);
         let entries = self.browser.entries();
         let visible = self.browser.visible_indices();
@@ -2363,6 +2474,10 @@ impl FilesView {
                     p.fill(rect(sidebar + 11.0, y + 8.0, 3.0, ROW_H - 16.0), 1.5, pal.accent);
                 } else if hovered(row) {
                     p.fill(row, 6.0, if self.high_contrast { pal.raised } else { skin.hover });
+                }
+                if entry.folder && self.drop_highlight.as_deref() == Some(entry.path.as_path()) {
+                    p.fill(row, 6.0, pal.accent.alpha(if pal.dark { 0.22 } else { 0.12 }));
+                    p.stroke(row, 6.0, 1.5, pal.accent);
                 }
                 let is_cursor = self.browser.cursor() == Some(entry.path.as_path());
                 if is_cursor && self.focus_visible {
@@ -2738,6 +2853,9 @@ impl FilesView {
             return;
         }
         let active = index == active_pane;
+        if self.drop_highlight.as_deref() == Some(path) {
+            p.stroke(rect(pane.x + 2.0, pane.y + 2.0, (pane.w - 4.0).max(0.0), (pane.h - 4.0).max(0.0)), 5.0, 2.0, pal.accent);
+        }
         if active {
             // Single integrated 2px accent hairline attached to the active pane's top edge.
             p.fill(rect(pane.x + 10.0, pane.y, (pane.w - 20.0).max(0.0), 2.0), 1.0, if self.high_contrast { pal.accent } else { pal.accent.alpha(0.86) });
@@ -3489,6 +3607,24 @@ mod tests {
     }
 
     #[test]
+    fn dnd_drop_zones_prefer_folder_rows_and_highlight_tracks_changes() {
+        let mut v = FilesView::fixture();
+        let zones = v.drop_zones(960.0, 680.0);
+        assert!(!zones.is_empty());
+        if let Some(row) = zones.iter().find(|z| v.browser.entries().iter().any(|e| e.folder && e.path == z.folder)) {
+            let (x, y, w, h) = row.rect;
+            assert!(row.contains(x + w * 0.5, y + h * 0.5));
+        }
+        let canvas = zones.last().unwrap();
+        assert!(canvas.contains(canvas.rect.0 + 4.0, canvas.rect.1 + 4.0));
+        assert!(v.set_drop_highlight(Some(canvas.folder.clone())));
+        assert!(!v.set_drop_highlight(Some(canvas.folder.clone())));
+        assert_eq!(v.drop_highlight.as_deref(), Some(canvas.folder.as_path()));
+        assert!(v.set_drop_highlight(None));
+        assert_eq!(v.drop_highlight.as_deref(), None);
+    }
+
+    #[test]
     fn canvas_menu_has_no_item_actions_and_opens_on_centered_keyboard_request() {
         let mut v = FilesView::fixture();
         v.viewport.set((640.0, 420.0));
@@ -3506,6 +3642,7 @@ mod tests {
                 context_menu::MenuAction::Refresh,
                 context_menu::MenuAction::OpenTerminal,
                 context_menu::MenuAction::OpenExplorer,
+                context_menu::MenuAction::MoreOptions,
             ]
         );
         assert!(m.layout.rect.x >= 0.0 && m.layout.rect.y >= 0.0);

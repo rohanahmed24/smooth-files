@@ -43,6 +43,8 @@ pub enum Msg {
     TransferConflict { id: u64, conflict: smooth_platform::fastcopy::Conflict, src_modified: Option<i64>, dst_modified: Option<i64>, reply: Sender<crate::transfer::ConflictAnswer> },
     TransferProgress { id: u64, progress: smooth_platform::fastcopy::TransferProgress },
     TransferDone { id: u64, result: Result<(smooth_platform::fastcopy::TransferReceipt, Option<crate::history::HistoryRecord>), String> },
+    DndHover(Option<PathBuf>),
+    DndDrop { destination: PathBuf, sources: Vec<PathBuf>, mode: smooth_platform::fastcopy::TransferMode },
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {

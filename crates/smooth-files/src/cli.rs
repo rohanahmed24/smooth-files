@@ -218,6 +218,7 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
                     "palette" => WorkspacePreview::Palette,
                     "transfer-card" => WorkspacePreview::TransferCard,
                     "conflict-sheet" => WorkspacePreview::ConflictSheet,
+                    "dnd-drop-highlight" => WorkspacePreview::DndDropHighlight,
                     _ => return Err(format!("Unsupported workspace preview: {v}")),
                 });
             }
