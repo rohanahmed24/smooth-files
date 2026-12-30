@@ -381,7 +381,7 @@ where
             return Err("A folder cannot be copied or moved into itself".into());
         }
         let same_vol = mode == TransferMode::Move && same_volume(source, destination);
-        add_source(&mut p, source, destination, mode, &mut reserved, same_vol, true, &mut resolve)?;
+        add_source(&mut p, source, destination, mode, &mut reserved, same_vol, true, &mut resolve, None, true)?;
     }
     // Large files first; small files are interleaved across destination parents.
     let mut large = Vec::new();
@@ -416,14 +416,32 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_source<F>(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, reserved: &mut HashSet<PathBuf>, same_vol: bool, root: bool, resolve: &mut F) -> Result<(), String>
+fn add_source<F>(
+    p: &mut TransferPlan,
+    src: &Path,
+    dst_parent: &Path,
+    mode: TransferMode,
+    reserved: &mut HashSet<PathBuf>,
+    same_vol: bool,
+    root: bool,
+    resolve: &mut F,
+    known_meta: Option<std::fs::Metadata>,
+    parent_exists: bool,
+) -> Result<(), String>
 where
     F: FnMut(&Conflict) -> Result<ConflictChoice, String>,
 {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("Cannot inspect {}: {e}", src.display()))?;
+    // Directory enumeration already carries the source metadata on Windows; reuse it instead of
+    // issuing a second stat per entry. Top-level sources have no cached metadata.
+    let meta = match known_meta {
+        Some(meta) => meta,
+        None => std::fs::symlink_metadata(src).map_err(|e| format!("Cannot inspect {}: {e}", src.display()))?,
+    };
     let Some(name) = src.file_name() else { return Err("The item has no name".into()) };
     let original_dst = dst_parent.join(name);
-    let existing_dst = std::fs::symlink_metadata(&original_dst).ok();
+    // A destination parent that is itself only planned (not present on disk) cannot contain a
+    // child of the same name, so skip the per-item destination existence probe in that case.
+    let existing_dst = if parent_exists { std::fs::symlink_metadata(&original_dst).ok() } else { None };
     if src == original_dst && mode == TransferMode::Move {
         p.skipped.push(src.to_path_buf());
         return Ok(());
@@ -539,7 +557,7 @@ where
         p.roots.push((src.to_path_buf(), dst.clone()));
     }
     if meta.is_dir() {
-        let dst_exists = dst.exists();
+        let dst_exists = replace;
         if mode == TransferMode::Move && !dst_exists && same_vol {
             p.jobs.push(Job { src: src.to_path_buf(), dst: dst.clone(), size: 0, op: JobOp::MoveWhole });
             return Ok(());
@@ -550,11 +568,14 @@ where
         }
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))? {
-            entries.push(entry.map_err(|e| format!("Cannot read {}: {e}", src.display()))?.path());
+            let entry = entry.map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+            let path = entry.path();
+            let child_meta = entry.metadata().or_else(|_| std::fs::symlink_metadata(&path)).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+            entries.push((path, child_meta));
         }
-        entries.sort();
-        for entry in entries {
-            add_source(p, &entry, &dst, mode, reserved, same_vol, false, resolve)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (entry, child_meta) in entries {
+            add_source(p, &entry, &dst, mode, reserved, same_vol, false, resolve, Some(child_meta), dst_exists)?;
         }
     } else {
         let sv = mode == TransferMode::Move && same_vol;
