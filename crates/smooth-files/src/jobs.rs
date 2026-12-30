@@ -45,6 +45,7 @@ pub enum Msg {
     SplitListing { window: u64, id: u64, folder: PathBuf, result: Result<Vec<folder::Row>, folder::ListError> },
     Watch { window: u64, folder: PathBuf, watch: u64 },
     Places { window: u64, places: Vec<folder::Place> },
+    DriveSpace { window: u64, values: Vec<(char, Option<smooth_platform::stats::DriveSpace>)> },
     Op(fileops::OpDone, Option<crate::history::HistoryRecord>),
     HistoryDone { id: u64, result: Result<crate::history::ReplayOutcome, smooth_platform::undo::HistoryError> },
     TransferStarted { id: u64, conflicts: Vec<smooth_platform::fastcopy::Conflict> },
@@ -209,6 +210,14 @@ pub fn files_places(link: &Link, window: u64) {
     let link = link.clone();
     util::thread("files-places", move || {
         link.send(Msg::Places { window, places: folder::places() });
+    });
+}
+
+pub fn files_drive_space(link: &Link, window: u64) {
+    let link = link.clone();
+    util::thread("files-drive-space", move || {
+        let values = smooth_platform::stats::fixed().into_iter().map(|letter| (letter, smooth_platform::stats::space(letter))).collect();
+        link.send(Msg::DriveSpace { window, values });
     });
 }
 

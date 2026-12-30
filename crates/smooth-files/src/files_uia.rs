@@ -52,6 +52,7 @@ pub fn event_for(act: &UiaAct) -> Option<UiaEvent> {
 enum Kind {
     List,
     Row,
+    Button,
 }
 
 #[derive(Clone)]
@@ -65,6 +66,7 @@ struct Node {
     r: Rect,
     selected: bool,
     focused: bool,
+    enabled: bool,
 }
 
 struct Snap {
@@ -106,15 +108,46 @@ fn build_snapshot(view: &FilesView, w: f32, h: f32) -> Snap {
                 r: modal,
                 selected: false,
                 focused: false,
+                enabled: true,
             },
-            Node { id: 2, parent: LIST_ID, kind: Kind::Row, name: smooth_core::i18n::tr("Open").to_string(), path: PathBuf::from("quicklook/open"), r: open_r, selected: false, focused: false },
-            Node { id: 3, parent: LIST_ID, kind: Kind::Row, name: smooth_core::i18n::tr("Close").to_string(), path: PathBuf::from("quicklook/close"), r: close_r, selected: true, focused: true },
+            Node {
+                id: 2,
+                parent: LIST_ID,
+                kind: Kind::Row,
+                name: smooth_core::i18n::tr("Open").to_string(),
+                path: PathBuf::from("quicklook/open"),
+                r: open_r,
+                selected: false,
+                focused: false,
+                enabled: true,
+            },
+            Node {
+                id: 3,
+                parent: LIST_ID,
+                kind: Kind::Row,
+                name: smooth_core::i18n::tr("Close").to_string(),
+                path: PathBuf::from("quicklook/close"),
+                r: close_r,
+                selected: true,
+                focused: true,
+                enabled: true,
+            },
         ];
         return Snap { nodes, focus: 3 };
     }
     if let Some((modal, items)) = view.uia_settings_items(w, h) {
         let mut nodes = Vec::with_capacity(items.len() + 1);
-        nodes.push(Node { id: LIST_ID, parent: 0, kind: Kind::List, name: smooth_core::i18n::tr("Settings").to_string(), path: PathBuf::from("settings"), r: modal, selected: false, focused: false });
+        nodes.push(Node {
+            id: LIST_ID,
+            parent: 0,
+            kind: Kind::List,
+            name: smooth_core::i18n::tr("Settings").to_string(),
+            path: PathBuf::from("settings"),
+            r: modal,
+            selected: false,
+            focused: false,
+            enabled: true,
+        });
         for (i, item) in items.into_iter().enumerate() {
             nodes.push(Node {
                 id: i + 2,
@@ -125,6 +158,7 @@ fn build_snapshot(view: &FilesView, w: f32, h: f32) -> Snap {
                 r: item.rect,
                 selected: item.focused,
                 focused: item.focused,
+                enabled: true,
             });
         }
         let focus = nodes.iter().find(|n| n.focused).map(|n| n.id).unwrap_or(LIST_ID);
@@ -132,9 +166,22 @@ fn build_snapshot(view: &FilesView, w: f32, h: f32) -> Snap {
     }
     let (list, rows) = view.uia_rows(w, h);
     let mut nodes = Vec::with_capacity(rows.len() + 1);
-    nodes.push(Node { id: LIST_ID, parent: 0, kind: Kind::List, name: view.folder().to_string_lossy().to_string(), path: view.folder().to_path_buf(), r: list, selected: false, focused: false });
+    nodes.push(Node {
+        id: LIST_ID,
+        parent: 0,
+        kind: Kind::List,
+        name: view.folder().to_string_lossy().to_string(),
+        path: view.folder().to_path_buf(),
+        r: list,
+        selected: false,
+        focused: false,
+        enabled: true,
+    });
     for row in rows {
-        nodes.push(Node { id: path_id(&row.path), parent: LIST_ID, kind: Kind::Row, name: row.name, path: row.path, r: row.rect, selected: row.selected, focused: row.focused });
+        nodes.push(Node { id: path_id(&row.path), parent: LIST_ID, kind: Kind::Row, name: row.name, path: row.path, r: row.rect, selected: row.selected, focused: row.focused, enabled: true });
+    }
+    for (i, (path, name, r, enabled)) in view.uia_bar_items(w, h).into_iter().enumerate() {
+        nodes.push(Node { id: 0x3e00_0000 + i, parent: LIST_ID, kind: Kind::Button, name, path: PathBuf::from(path), r, selected: false, focused: false, enabled });
     }
     let focus = nodes.iter().find(|n| n.focused).map(|n| n.id).unwrap_or(LIST_ID);
     Snap { nodes, focus }
@@ -210,6 +257,7 @@ fn runtime(kind: Kind, id: usize) -> Result<*mut SAFEARRAY> {
     let kind = match kind {
         Kind::List => 1i32,
         Kind::Row => 2i32,
+        Kind::Button => 3i32,
     };
     let vals = [UiaAppendRuntimeId as i32, kind, ((id >> 16) & 0xffff) as i32, (id & 0xffff) as i32];
     unsafe {
@@ -299,6 +347,9 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         let s = on_list(self.win)?;
+        if let Some(n) = s.nodes.iter().find(|n| n.kind == Kind::Button && contains(self.win, n.r, x, y)) {
+            return Ok(BarButton { win: self.win, id: n.id, path: n.path.clone() }.into());
+        }
         if let Some(n) = s.nodes.iter().find(|n| n.kind == Kind::Row && contains(self.win, n.r, x, y)) {
             return Ok(Row { win: self.win, id: n.id, path: n.path.clone() }.into());
         }
@@ -317,6 +368,7 @@ fn fragment(win: isize, n: &Node) -> IRawElementProviderFragment {
     match n.kind {
         Kind::List => List { win, id: n.id }.into(),
         Kind::Row => Row { win, id: n.id, path: n.path.clone() }.into(),
+        Kind::Button => BarButton { win, id: n.id, path: n.path.clone() }.into(),
     }
 }
 
@@ -366,8 +418,8 @@ impl IRawElementProviderFragment_Impl for List_Impl {
         let s = on_list(self.win)?;
         match d {
             NavigateDirection_Parent => Ok(Root { win: self.win }.into()),
-            NavigateDirection_FirstChild => s.nodes.iter().find(|n| n.parent == self.id).map(|n| fragment(self.win, n)).ok_or_else(Error::empty),
-            NavigateDirection_LastChild => s.nodes.iter().rev().find(|n| n.parent == self.id).map(|n| fragment(self.win, n)).ok_or_else(Error::empty),
+            NavigateDirection_FirstChild => s.nodes.iter().find(|n| n.parent == self.id && n.kind != Kind::Button).map(|n| fragment(self.win, n)).ok_or_else(Error::empty),
+            NavigateDirection_LastChild => s.nodes.iter().rev().find(|n| n.parent == self.id && n.kind != Kind::Button).map(|n| fragment(self.win, n)).ok_or_else(Error::empty),
             _ => nothing(),
         }
     }
@@ -457,7 +509,7 @@ impl IRawElementProviderSimple_Impl for Row_Impl {
 impl IRawElementProviderFragment_Impl for Row_Impl {
     fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let s = on_list(self.win)?;
-        let rows: Vec<&Node> = s.nodes.iter().filter(|n| n.parent == LIST_ID).collect();
+        let rows: Vec<&Node> = s.nodes.iter().filter(|n| n.parent == LIST_ID && n.kind != Kind::Button).collect();
         let at = rows.iter().position(|n| n.id == self.id && n.path == self.path).ok_or_else(missing)?;
         match d {
             NavigateDirection_Parent => Ok(List { win: self.win, id: LIST_ID }.into()),
@@ -513,6 +565,93 @@ impl ISelectionItemProvider_Impl for Row_Impl {
     }
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
         Ok(List { win: self.win, id: LIST_ID }.into())
+    }
+}
+
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IInvokeProvider)]
+struct BarButton {
+    win: isize,
+    id: usize,
+    path: PathBuf,
+}
+impl BarButton {
+    fn get<T>(&self, f: impl FnOnce(&Node) -> T) -> Result<T> {
+        node(self.win, self.id, Some(&self.path)).map(|(_, n)| f(&n))
+    }
+    fn again(&self) -> BarButton {
+        BarButton { win: self.win, id: self.id, path: self.path.clone() }
+    }
+}
+impl IRawElementProviderSimple_Impl for BarButton_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_UseComThreading)
+    }
+    fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
+        self.get(|_| ())?;
+        if p == UIA_InvokePatternId {
+            IInvokeProvider::from(self.again()).cast()
+        } else {
+            nothing()
+        }
+    }
+    fn GetPropertyValue(&self, p: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        self.get(|n| match p {
+            UIA_NamePropertyId => VARIANT::from(n.name.as_str()),
+            UIA_ControlTypePropertyId => VARIANT::from(UIA_ButtonControlTypeId.0),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(true),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(false),
+            UIA_IsEnabledPropertyId => VARIANT::from(n.enabled),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
+            UIA_IsOffscreenPropertyId => VARIANT::from(false),
+            UIA_AutomationIdPropertyId => VARIANT::from(n.path.to_string_lossy().as_ref()),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        nothing()
+    }
+}
+impl IRawElementProviderFragment_Impl for BarButton_Impl {
+    fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let s = on_list(self.win)?;
+        let buttons: Vec<&Node> = s.nodes.iter().filter(|n| n.kind == Kind::Button).collect();
+        let at = buttons.iter().position(|n| n.id == self.id && n.path == self.path).ok_or_else(missing)?;
+        match d {
+            NavigateDirection_Parent => Ok(List { win: self.win, id: LIST_ID }.into()),
+            NavigateDirection_NextSibling => buttons.get(at + 1).map(|n| fragment(self.win, n)).ok_or_else(Error::empty),
+            NavigateDirection_PreviousSibling => {
+                if at > 0 {
+                    Ok(fragment(self.win, buttons[at - 1]))
+                } else {
+                    nothing()
+                }
+            }
+            _ => nothing(),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        self.get(|_| ())?;
+        runtime(Kind::Button, self.id)
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        self.get(|n| screen_rect(self.win, n.r))
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        self.get(|_| ())?;
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        Ok(Root { win: self.win }.into())
+    }
+}
+impl IInvokeProvider_Impl for BarButton_Impl {
+    fn Invoke(&self) -> Result<()> {
+        self.get(|_| ())?;
+        ask(self.win, UiaAct::Invoke(self.path.clone()));
+        Ok(())
     }
 }
 
@@ -604,5 +743,23 @@ mod tests {
         let s = build_snapshot(&view, 1000.0, 680.0);
         assert!(s.nodes.iter().any(|n| n.kind == Kind::Row && n.name == "README.md" && n.selected));
         assert!(s.nodes.iter().all(|n| n.r.x >= 0.0 && n.r.y >= 0.0 && n.r.w > 0.0 && n.r.h > 0.0));
+    }
+
+    #[test]
+    fn snapshot_exposes_bar_buttons_names_enabled_state_and_invoke() {
+        let mut view = FilesView::fixture();
+        let s = build_snapshot(&view, 1000.0, 680.0);
+        let buttons: Vec<&Node> = s.nodes.iter().filter(|n| n.kind == Kind::Button).collect();
+        assert_eq!(buttons.len(), 13);
+        let new = buttons.iter().find(|n| n.path == std::path::Path::new("bar/command/new")).unwrap();
+        assert_eq!(new.name, smooth_core::i18n::tr("New folder"));
+        assert!(new.enabled);
+        let paste = buttons.iter().find(|n| n.path == std::path::Path::new("bar/command/paste")).unwrap();
+        assert!(!paste.enabled);
+        assert!(matches!(view.uia_invoke(std::path::Path::new("bar/command/paste")), crate::files_view::Outcome::None));
+        let grid = buttons.iter().find(|n| n.path == std::path::Path::new("bar/status/grid")).unwrap();
+        assert_eq!(grid.name, smooth_core::i18n::tr("Grid"));
+        assert!(matches!(view.uia_invoke(std::path::Path::new("bar/status/grid")), crate::files_view::Outcome::Changed));
+        assert_eq!(view.view_mode(), crate::files_view::ViewMode::Grid);
     }
 }

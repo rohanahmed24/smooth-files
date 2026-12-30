@@ -123,6 +123,87 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandAction {
+    New,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    Sort,
+    Split,
+    QuickLook,
+}
+
+impl CommandAction {
+    const ALL: [Self; 9] = [Self::New, Self::Cut, Self::Copy, Self::Paste, Self::Rename, Self::Delete, Self::Sort, Self::Split, Self::QuickLook];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::New => "New folder",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::Rename => "Rename",
+            Self::Delete => "Delete",
+            Self::Sort => "Sort",
+            Self::Split => "Split",
+            Self::QuickLook => "Quick Look",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Cut => "cut",
+            Self::Copy => "copy",
+            Self::Paste => "paste",
+            Self::Rename => "rename",
+            Self::Delete => "delete",
+            Self::Sort => "sort",
+            Self::Split => "split",
+            Self::QuickLook => "quicklook",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAction {
+    Details,
+    Grid,
+    Split,
+    QuickLook,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CommandBarHit {
+    action: CommandAction,
+    rect: Rect,
+    enabled: bool,
+    compact: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StatusControls {
+    details: Rect,
+    grid: Rect,
+    view: Rect,
+    split: Rect,
+    quicklook: Rect,
+}
+
+fn view_mode_shortcut(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<ViewMode> {
+    if !ctrl || !shift || alt {
+        return None;
+    }
+    match vk {
+        0x31 => Some(ViewMode::Details),
+        0x32 => Some(ViewMode::Grid),
+        _ => None,
+    }
+}
+
 /// One drop target in logical client coordinates. Zones are ordered by priority.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DropZone {
@@ -887,6 +968,8 @@ impl FilesView {
             row("অনেক_লম্বা_বাংলা_স্ক্রিনশট_ফাইলের_নাম_২০২৬_আরও_অনেক_লম্বা_নাম_পরীক্ষা.png", false, Some(245_760), Some(1_767_398_400)),
         ]);
         view.browser.reveal(folder.join("README.md"));
+        view.drive_space.insert('C', DriveSpace { available: 229_780_922_368, total: 549_755_813_888 });
+        view.drive_space.insert('D', DriveSpace { available: 126_701_862_912, total: 1_099_511_627_776 });
         view
     }
 
@@ -1342,6 +1425,11 @@ impl FilesView {
     }
 
     pub fn uia_invoke(&mut self, path: &Path) -> Outcome {
+        if let Some(text) = path.to_str() {
+            if text.starts_with("bar/") {
+                return self.uia_bar_invoke(text);
+            }
+        }
         if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
         }
@@ -2292,6 +2380,12 @@ impl FilesView {
             }
             return Outcome::Changed;
         }
+        if !right && (HEADER + TOOLBAR..HEADER + TOOLBAR + COMMAND_BAR_H).contains(&y) {
+            return self.press_command_bar(w, x, y);
+        }
+        if !right && y >= h - STATUS {
+            return self.press_status_bar(w, h, x, y);
+        }
         let sidebar = Self::sidebar_width(w);
         let rows_y = self.rows_top();
         if self.archive.is_some() && rect(sidebar, self.archive_top(), (w - sidebar).max(0.0), ARCHIVE_BAR_H).contains(x, y) {
@@ -3114,7 +3208,7 @@ impl FilesView {
             if drive_letter.is_ascii_alphabetic() {
                 if let Some(ds) = self.drive_space.get(&drive_letter.to_ascii_uppercase()) {
                     let free = ds.available;
-                    if free >= 1_099_511_627_776 {
+                    if free >= 1_099_576_627_776 {
                         return format!("{:.1} TB free", free as f64 / 1_099_511_627_776.0);
                     } else if free >= 1_073_741_824 {
                         return format!("{:.1} GB free", free as f64 / 1_073_741_824.0);
@@ -3127,6 +3221,195 @@ impl FilesView {
             }
         }
         String::new()
+    }
+
+    fn command_enabled(&self, action: CommandAction) -> bool {
+        let selected = self.browser.selected().len();
+        match action {
+            CommandAction::New | CommandAction::Sort | CommandAction::Split | CommandAction::QuickLook => true,
+            CommandAction::Cut | CommandAction::Copy | CommandAction::Delete => selected > 0,
+            CommandAction::Paste => self.clipboard_has_files,
+            CommandAction::Rename => selected == 1,
+        }
+    }
+
+    fn command_bar_hits(&self, w: f32) -> Vec<CommandBarHit> {
+        let sidebar = Self::sidebar_width(w);
+        let start = sidebar + 12.0;
+        let available = (w - start - 12.0).max(0.0);
+        let labels: Vec<String> = CommandAction::ALL.iter().map(|a| tr(a.label()).to_string()).collect();
+        let label_width = |s: &str| s.chars().count() as f32 * 6.0;
+        let full: f32 = CommandAction::ALL.iter().zip(labels.iter()).map(|(_, l)| 44.0 + label_width(l)).sum::<f32>() + 4.0 * 8.0 + 9.0 * 4.0;
+        let compact = full > available;
+        let mut x = start;
+        let mut out = Vec::with_capacity(CommandAction::ALL.len());
+        let y = HEADER + TOOLBAR + 4.0;
+        let h = COMMAND_BAR_H - 8.0;
+        for (i, action) in CommandAction::ALL.iter().enumerate() {
+            if matches!(i, 1 | 4 | 6 | 7) {
+                x += 8.0;
+            }
+            let bw = if compact { 32.0 } else { 44.0 + label_width(&labels[i]) };
+            out.push(CommandBarHit { action: *action, rect: rect(x, y, bw, h), enabled: self.command_enabled(*action), compact });
+            x += bw + 4.0;
+        }
+        out
+    }
+
+    fn press_command_bar(&mut self, w: f32, x: f32, y: f32) -> Outcome {
+        if let Some(hit) = self.command_bar_hits(w).into_iter().find(|h| h.rect.contains(x, y)) {
+            if hit.enabled {
+                return self.dispatch_command_action(hit.action);
+            }
+        }
+        Outcome::None
+    }
+
+    fn press_status_bar(&mut self, w: f32, h: f32, x: f32, y: f32) -> Outcome {
+        let controls = self.status_controls(w, h);
+        let action = if controls.details.contains(x, y) {
+            Some(StatusAction::Details)
+        } else if controls.grid.contains(x, y) {
+            Some(StatusAction::Grid)
+        } else if controls.split.contains(x, y) {
+            Some(StatusAction::Split)
+        } else if controls.quicklook.contains(x, y) {
+            Some(StatusAction::QuickLook)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            return self.dispatch_status_action(action);
+        }
+        Outcome::None
+    }
+
+    fn status_controls(&self, w: f32, h: f32) -> StatusControls {
+        let sy = (h - STATUS).max(0.0);
+        let seg_h = STATUS - 8.0;
+        let seg_y = sy + 4.0;
+        let gap = 8.0;
+        let right = w - 12.0;
+        let label_w = |s: &str| s.chars().count() as f32 * 8.0;
+        let ql_w = label_w(tr("Quick Look")) + 24.0;
+        let quicklook = rect((right - ql_w).max(0.0), seg_y, ql_w, seg_h);
+        let split_w = label_w(tr("Split")) + 24.0;
+        let split = rect((quicklook.x - gap - split_w).max(0.0), seg_y, split_w, seg_h);
+        let details_w = label_w(tr("Details")) + 16.0;
+        let grid_w = label_w(tr("Grid")) + 16.0;
+        let view_w = details_w + grid_w + 14.0;
+        let view = rect((split.x - gap - view_w).max(0.0), seg_y, view_w, seg_h);
+        let details = rect(view.x + 4.0, seg_y, details_w, seg_h);
+        let grid = rect(details.x + details_w + 6.0, seg_y, grid_w, seg_h);
+        StatusControls { details, grid, view, split, quicklook }
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) -> Outcome {
+        if self.view_mode == mode {
+            Outcome::None
+        } else {
+            self.view_mode = mode;
+            Outcome::Changed
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    fn dispatch_command_action(&mut self, action: CommandAction) -> Outcome {
+        if !self.command_enabled(action) {
+            return Outcome::None;
+        }
+        let file_command = match action {
+            CommandAction::New => Some(FileCommand::NewFolder),
+            CommandAction::Cut => Some(FileCommand::Cut),
+            CommandAction::Copy => Some(FileCommand::Copy),
+            CommandAction::Paste => Some(FileCommand::Paste),
+            CommandAction::Rename => Some(FileCommand::Rename),
+            CommandAction::Delete => Some(FileCommand::Delete),
+            CommandAction::Sort | CommandAction::Split | CommandAction::QuickLook => None,
+        };
+        if let Some(command) = file_command {
+            return self.dispatch_command(command);
+        }
+        match action {
+            CommandAction::Sort => {
+                let key = self.browser.sort().key;
+                self.browser.toggle_sort(key);
+                self.workspace.set_sort(self.browser.sort());
+                self.session_dirty = true;
+                Outcome::Changed
+            }
+            CommandAction::Split => self.dispatch_workspace_command(WorkspaceCommand::ToggleSplit),
+            CommandAction::QuickLook => self.dispatch_workspace_command(WorkspaceCommand::QuickLook),
+            _ => Outcome::None,
+        }
+    }
+
+    fn dispatch_status_action(&mut self, action: StatusAction) -> Outcome {
+        match action {
+            StatusAction::Details => self.set_view_mode(ViewMode::Details),
+            StatusAction::Grid => self.set_view_mode(ViewMode::Grid),
+            StatusAction::Split => self.dispatch_workspace_command(WorkspaceCommand::ToggleSplit),
+            StatusAction::QuickLook => self.dispatch_workspace_command(WorkspaceCommand::QuickLook),
+        }
+    }
+
+    pub fn set_drive_space(&mut self, values: &[(char, Option<DriveSpace>)]) -> bool {
+        let mut changed = false;
+        for (letter, space) in values {
+            let key = letter.to_ascii_uppercase();
+            match space {
+                Some(ds) => {
+                    if self.drive_space.get(&key) != Some(ds) {
+                        self.drive_space.insert(key, *ds);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if self.drive_space.remove(&key).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn uia_bar_items(&self, w: f32, h: f32) -> Vec<(String, String, Rect, bool)> {
+        let mut out = Vec::new();
+        for hit in self.command_bar_hits(w) {
+            out.push((format!("bar/command/{}", hit.action.key()), tr(hit.action.label()).to_string(), hit.rect, hit.enabled));
+        }
+        let controls = self.status_controls(w, h);
+        out.push(("bar/status/details".into(), tr("Details").to_string(), controls.details, true));
+        out.push(("bar/status/grid".into(), tr("Grid").to_string(), controls.grid, true));
+        out.push(("bar/status/split".into(), tr("Split").to_string(), controls.split, true));
+        out.push(("bar/status/quicklook".into(), tr("Quick Look").to_string(), controls.quicklook, true));
+        out
+    }
+
+    fn uia_bar_invoke(&mut self, path: &str) -> Outcome {
+        if let Some(key) = path.strip_prefix("bar/command/") {
+            if let Some(action) = CommandAction::ALL.iter().copied().find(|a| a.key() == key) {
+                return self.dispatch_command_action(action);
+            }
+        }
+        if let Some(key) = path.strip_prefix("bar/status/") {
+            let action = match key {
+                "details" => Some(StatusAction::Details),
+                "grid" => Some(StatusAction::Grid),
+                "split" => Some(StatusAction::Split),
+                "quicklook" => Some(StatusAction::QuickLook),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return self.dispatch_status_action(action);
+            }
+        }
+        Outcome::None
     }
 
     fn start_location(&mut self) -> Outcome {
@@ -3571,6 +3854,9 @@ impl FilesView {
             self.location_focus = false;
             self.focus_visible = true;
             return Outcome::Changed;
+        }
+        if let Some(mode) = view_mode_shortcut(vk, ctrl, shift, alt) {
+            return self.set_view_mode(mode);
         }
         if let Some(command) = WorkspaceCommand::shortcut(vk, ctrl, shift, alt) {
             if self.filter_focus && matches!(command, WorkspaceCommand::Undo | WorkspaceCommand::Redo) {
@@ -4416,19 +4702,15 @@ impl FilesView {
         // Right side: View Mode switcher (Details/Grid), Split toggle, Quick-Look toggle
         let seg_h = STATUS - 8.0;
         let seg_y = sy + 4.0;
-        let seg_gap = 8.0;
-        let mut seg_x = content_right;
+        let controls = self.status_controls(w, h);
 
         // Quick-Look toggle
         {
             let label = tr("Quick Look");
-            let label_w = p.measure(label, 11.5, 400);
-            let seg_w = label_w + 24.0;
-            seg_x -= seg_w;
-            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let seg_rect = controls.quicklook;
             let has_ql = self.quicklook.is_some();
             let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
-            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            let hot = seg_rect.contains(mx, my);
             if hot {
                 p.fill(seg_rect, 6.0, skin.hover);
             }
@@ -4436,21 +4718,17 @@ impl FilesView {
                 p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
             }
             let icon_color = if has_ql { pal.accent } else { pal.dim };
-            p.icon('👁', rect(seg_x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
-            text!(&label, rect(seg_x + 28.0, seg_y, label_w, seg_h), 11.5, 400, icon_color, Align::Left);
-            seg_x -= seg_gap;
+            p.icon('👁', rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            text!(&label, rect(seg_rect.x + 28.0, seg_y, (seg_rect.w - 32.0).max(0.0), seg_h), 11.5, 400, icon_color, Align::Left);
         }
 
         // Split View toggle
         {
             let label = tr("Split");
-            let label_w = p.measure(label, 11.5, 400);
-            let seg_w = label_w + 24.0;
-            seg_x -= seg_w;
-            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let seg_rect = controls.split;
             let is_split = self.workspace.is_split();
             let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
-            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            let hot = seg_rect.contains(mx, my);
             if hot {
                 p.fill(seg_rect, 6.0, skin.hover);
             }
@@ -4458,22 +4736,17 @@ impl FilesView {
                 p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
             }
             let icon_color = if is_split { pal.accent } else { pal.dim };
-            p.icon('⧉', rect(seg_x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
-            text!(&label, rect(seg_x + 28.0, seg_y, label_w, seg_h), 11.5, 400, icon_color, Align::Left);
-            seg_x -= seg_gap;
+            p.icon('⧉', rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            text!(&label, rect(seg_rect.x + 28.0, seg_y, (seg_rect.w - 32.0).max(0.0), seg_h), 11.5, 400, icon_color, Align::Left);
         }
 
         // View Mode switcher (Details/Grid)
         {
             let details_label = tr("Details");
             let grid_label = tr("Grid");
-            let details_w = p.measure(details_label, 11.5, 400);
-            let grid_w = p.measure(grid_label, 11.5, 400);
-            let seg_w = details_w + grid_w + 32.0; // padding for both
-            seg_x -= seg_w;
-            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let seg_rect = controls.view;
             let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
-            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            let hot = seg_rect.contains(mx, my);
             if hot {
                 p.fill(seg_rect, 6.0, skin.hover);
             }
@@ -4481,38 +4754,32 @@ impl FilesView {
             p.fill(seg_rect, 6.0, skin.layer2);
 
             // Details segment
-            let details_x = seg_x + 8.0;
-            let details_rect = rect(details_x, seg_y, details_w + 16.0, seg_h);
+            let details_rect = controls.details;
             let is_details = matches!(self.view_mode, ViewMode::Details);
             if is_details {
                 p.fill(details_rect, 6.0, pal.accent.alpha(0.2));
             }
             let details_color = if is_details {
                 pal.accent
+            } else if hot {
+                pal.text
             } else {
-                if hot {
-                    pal.text
-                } else {
-                    pal.dim
-                }
+                pal.dim
             };
             text!(&details_label, details_rect, 11.5, is_details as u16 * 200 + 400, details_color, Align::Center);
 
             // Grid segment
-            let grid_x = details_x + details_w + 16.0 + 8.0;
-            let grid_rect = rect(grid_x, seg_y, grid_w + 16.0, seg_h);
+            let grid_rect = controls.grid;
             let is_grid = matches!(self.view_mode, ViewMode::Grid);
             if is_grid {
                 p.fill(grid_rect, 6.0, pal.accent.alpha(0.2));
             }
             let grid_color = if is_grid {
                 pal.accent
+            } else if hot {
+                pal.text
             } else {
-                if hot {
-                    pal.text
-                } else {
-                    pal.dim
-                }
+                pal.dim
             };
             text!(&grid_label, grid_rect, 11.5, is_grid as u16 * 200 + 400, grid_color, Align::Center);
         }
@@ -4666,7 +4933,7 @@ impl FilesView {
         p.fill(rect(0.0, cmd_y + cmd_h - 1.0, w, 1.0), 0.0, skin.line);
 
         let has_selection = !self.browser.selected().is_empty();
-        let narrow = w < 640.0;
+        let narrow = self.command_bar_hits(w).first().is_some_and(|h| h.compact);
 
         let mut x = content_left;
         let btn_h = cmd_h - 8.0;
@@ -4691,7 +4958,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 500, align: Align::Left, color: pal.text, wrap: false },
                 );
             }
@@ -4742,7 +5009,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
                 );
             }
@@ -4789,7 +5056,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
                 );
             }
@@ -4836,7 +5103,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
                 );
             }
@@ -4887,7 +5154,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
                 );
             }
@@ -4934,7 +5201,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
                 );
             }
@@ -4958,7 +5225,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: pal.dim, wrap: false },
                 );
             }
@@ -4984,7 +5251,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: icon_color, wrap: false },
                 );
             }
@@ -5006,7 +5273,7 @@ impl FilesView {
             if !narrow {
                 p.text(
                     label,
-                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 4.0, btn_h),
                     TextStyle { size: 12.0, weight: 400, align: Align::Left, color: icon_color, wrap: false },
                 );
             }
@@ -6574,5 +6841,94 @@ mod tests {
         // Space or Escape closes cleanly and emits QuickLookClose.
         assert_eq!(view.key(0x20, false, false, false, 15), Outcome::QuickLookClose);
         assert!(!view.quicklook_open());
+    }
+
+    #[test]
+    fn command_bar_enablement_tracks_selection_and_clipboard() {
+        let mut v = FilesView::fixture();
+        let enabled = |v: &FilesView, a: CommandAction| v.command_bar_hits(1000.0).into_iter().find(|h| h.action == a).unwrap().enabled;
+        assert!(enabled(&v, CommandAction::New));
+        assert!(enabled(&v, CommandAction::Cut));
+        assert!(enabled(&v, CommandAction::Copy));
+        assert!(enabled(&v, CommandAction::Rename));
+        assert!(enabled(&v, CommandAction::Delete));
+        assert!(!enabled(&v, CommandAction::Paste));
+        v.set_clipboard_has_files(true);
+        assert!(enabled(&v, CommandAction::Paste));
+        v.browser.clear_selection();
+        assert!(!enabled(&v, CommandAction::Cut));
+        assert!(!enabled(&v, CommandAction::Copy));
+        assert!(!enabled(&v, CommandAction::Rename));
+        assert!(!enabled(&v, CommandAction::Delete));
+        assert!(enabled(&v, CommandAction::New));
+    }
+
+    #[test]
+    fn command_bar_click_dispatch_ignores_disabled_and_routes_host_commands() {
+        let mut v = FilesView::fixture();
+        let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let paste = v.command_bar_hits(1000.0).into_iter().find(|h| h.action == CommandAction::Paste).unwrap();
+        assert!(!paste.enabled);
+        let (x, y) = center(paste.rect);
+        assert_eq!(v.press_command_bar(1000.0, x, y), Outcome::None);
+        v.set_clipboard_has_files(true);
+        let paste = v.command_bar_hits(1000.0).into_iter().find(|h| h.action == CommandAction::Paste).unwrap();
+        let (x, y) = center(paste.rect);
+        assert!(matches!(v.press_command_bar(1000.0, x, y), Outcome::Paste { .. }));
+        let new_folder = v.command_bar_hits(1000.0).into_iter().find(|h| h.action == CommandAction::New).unwrap();
+        let (x, y) = center(new_folder.rect);
+        assert!(matches!(v.press_command_bar(1000.0, x, y), Outcome::NewFolder { .. }));
+        v.browser.clear_selection();
+        let copy = v.command_bar_hits(1000.0).into_iter().find(|h| h.action == CommandAction::Copy).unwrap();
+        let (x, y) = center(copy.rect);
+        assert_eq!(v.press_command_bar(1000.0, x, y), Outcome::None);
+    }
+
+    #[test]
+    fn status_bar_click_toggles_view_split_and_quicklook() {
+        let mut v = FilesView::fixture();
+        let w = 1000.0;
+        let h = 680.0;
+        let controls = v.status_controls(w, h);
+        let (x, y) = (controls.grid.x + controls.grid.w / 2.0, controls.grid.y + controls.grid.h / 2.0);
+        assert_eq!(v.press_status_bar(w, h, x, y), Outcome::Changed);
+        assert_eq!(v.view_mode, ViewMode::Grid);
+        let (x, y) = (controls.details.x + controls.details.w / 2.0, controls.details.y + controls.details.h / 2.0);
+        assert_eq!(v.press_status_bar(w, h, x, y), Outcome::Changed);
+        assert_eq!(v.view_mode, ViewMode::Details);
+        let (x, y) = (controls.split.x + controls.split.w / 2.0, controls.split.y + controls.split.h / 2.0);
+        let _ = v.press_status_bar(w, h, x, y);
+        assert!(v.workspace.is_split());
+        let _ = v.press_status_bar(w, h, x, y);
+        assert!(!v.workspace.is_split());
+        let (x, y) = (controls.quicklook.x + controls.quicklook.w / 2.0, controls.quicklook.y + controls.quicklook.h / 2.0);
+        let _ = v.press_status_bar(w, h, x, y);
+        assert!(v.quicklook_open());
+    }
+
+    #[test]
+    fn view_mode_shortcuts_route_ctrl_shift_one_and_two() {
+        let mut v = FilesView::fixture();
+        assert_eq!(v.set_view_mode(ViewMode::Grid), Outcome::Changed);
+        assert_eq!(v.key(0x31, true, true, false, 15), Outcome::Changed);
+        assert_eq!(v.view_mode, ViewMode::Details);
+        assert_eq!(v.key(0x32, true, true, false, 15), Outcome::Changed);
+        assert_eq!(v.view_mode, ViewMode::Grid);
+        assert_eq!(v.key(0x31, true, false, false, 15), Outcome::None);
+        assert_eq!(v.key(0x32, true, true, true, 15), Outcome::None);
+        assert_eq!(v.key(0x33, true, true, false, 15), Outcome::None);
+    }
+
+    #[test]
+    fn drive_space_updates_track_new_same_and_removed_entries() {
+        let mut v = FilesView::fixture();
+        let old = *v.drive_space.get(&'C').unwrap();
+        assert!(!v.set_drive_space(&[('C', Some(old))]));
+        let fresh = DriveSpace { available: 107_374_182_400, total: old.total };
+        assert!(v.set_drive_space(&[('c', Some(fresh))]));
+        assert_eq!(v.active_drive_free_space(), "100.0 GB free");
+        assert!(v.set_drive_space(&[('D', None)]));
+        assert!(!v.drive_space.contains_key(&'D'));
+        assert!(!v.set_drive_space(&[('D', None)]));
     }
 }

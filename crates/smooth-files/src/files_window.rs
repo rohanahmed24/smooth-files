@@ -610,11 +610,13 @@ impl FilesWindow {
         let id = self.view.show(folder.clone(), select);
         let cancel = Arc::new(AtomicBool::new(false));
         jobs::files_list(&self.link, self.view.session(), id, folder, cancel.clone());
+        jobs::files_drive_space(&self.link, self.view.session());
         self.active = Some((id, cancel));
         self.sync_title();
     }
 
     pub fn refresh(&mut self) {
+        jobs::files_drive_space(&self.link, self.view.session());
         if let Some((id, archive, prefix)) = self.view.refresh_archive_request() {
             jobs::files_archive(&self.link, self.view.session(), id, archive, prefix);
             return;
@@ -760,7 +762,19 @@ impl FilesWindow {
             return false;
         }
         self.view.set_places(places);
+        self.refresh_drive_space();
         true
+    }
+
+    pub fn refresh_drive_space(&self) {
+        jobs::files_drive_space(&self.link, self.view.session());
+    }
+
+    pub fn on_drive_space(&mut self, window: u64, values: Vec<(char, Option<smooth_platform::stats::DriveSpace>)>) -> bool {
+        if !self.view.accepts(window) {
+            return false;
+        }
+        self.view.set_drive_space(&values)
     }
 
     pub fn raise_uia_event(&self, path: &std::path::Path, event: crate::files_uia::UiaEvent) {
