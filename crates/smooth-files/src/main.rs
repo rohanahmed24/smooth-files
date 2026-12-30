@@ -12,6 +12,7 @@ mod host;
 mod jobs;
 mod render;
 mod state;
+mod storage;
 mod transfer;
 mod transfer_ui;
 mod ui;
@@ -77,16 +78,14 @@ fn main() -> ExitCode {
             } else {
                 smooth_core::i18n::set_language(&lang);
             }
-            let folder = match folder {
-                Some(p) => p,
-                None => match home() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        attach_console();
-                        eprintln!("smooth-files: {e}");
-                        return ExitCode::from(1);
-                    }
-                },
+            let fallback = match home() {
+                Ok(p) => p,
+                Err(_) if folder.is_some() => folder.clone().unwrap_or_default(),
+                Err(e) => {
+                    attach_console();
+                    eprintln!("smooth-files: {e}");
+                    return ExitCode::from(1);
+                }
             };
             let _queue = unsafe {
                 use windows::Win32::System::WinRT::*;
@@ -105,7 +104,7 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            match host::run_mode(folder, true) {
+            match host::run_mode(folder, fallback, true) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     attach_console();
@@ -139,16 +138,14 @@ fn main() -> ExitCode {
             } else {
                 smooth_core::i18n::set_language(&lang);
             }
-            let folder = match folder {
-                Some(p) => p,
-                None => match home() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        attach_console();
-                        eprintln!("smooth-files: {e}");
-                        return ExitCode::from(1);
-                    }
-                },
+            let fallback = match home() {
+                Ok(p) => p,
+                Err(_) if folder.is_some() => folder.clone().unwrap_or_default(),
+                Err(e) => {
+                    attach_console();
+                    eprintln!("smooth-files: {e}");
+                    return ExitCode::from(1);
+                }
             };
             // COM/WinRT apartment and dispatcher must live until host teardown; process exit cleans up,
             // matching the donor render path (explicit RoUninitialize while Gfx is alive crashed at exit).
@@ -169,7 +166,7 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            match host::run_mode(folder, false) {
+            match host::run_mode(folder, fallback, false) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     attach_console();

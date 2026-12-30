@@ -36,7 +36,7 @@ pub enum Cli {
 
 pub fn usage() -> &'static str {
     "Smooth Files — standalone companion file explorer for Smooth\n\n\
-     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --background [folder]\n  smooth-files.exe --quit\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette|transfer-card|conflict-sheet]\n\n\
+     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --background [folder]\n  smooth-files.exe --quit\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette|bookmarks|transfer-card|conflict-sheet]\n\n\
      With no folder, Home opens. A folder may be an absolute native path, a UNC path, or a file:/// URI.\n\
      Exit codes: 0 ok, 1 runtime error, 2 invalid arguments."
 }
@@ -216,6 +216,7 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
                     "tabs" => WorkspacePreview::Tabs,
                     "split" => WorkspacePreview::Split,
                     "palette" => WorkspacePreview::Palette,
+                    "bookmarks" => WorkspacePreview::Bookmarks,
                     "transfer-card" => WorkspacePreview::TransferCard,
                     "conflict-sheet" => WorkspacePreview::ConflictSheet,
                     "dnd-drop-highlight" => WorkspacePreview::DndDropHighlight,
@@ -340,6 +341,11 @@ mod tests {
         assert_eq!(
             p,
             Cli::Render(RenderArgs { out: "out.png".into(), theme: Theme::Dark, lang: "en".into(), scale: 1.0, glass: false, narrow: false, menu: None, preview: Some(WorkspacePreview::Split) })
+        );
+        let bm = parse(["--render", "out.png", "--preview", "bookmarks", "--scale", "1.5", "--glass"].map(os)).unwrap();
+        assert_eq!(
+            bm,
+            Cli::Render(RenderArgs { out: "out.png".into(), theme: Theme::Dark, lang: "en".into(), scale: 1.5, glass: true, narrow: false, menu: None, preview: Some(WorkspacePreview::Bookmarks) })
         );
         assert!(parse(["--render", "out.png", "--scale", "0"].map(os)).is_err());
         assert!(parse(["--render", "out.png", "--preview", "other"].map(os)).is_err());

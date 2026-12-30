@@ -16,6 +16,7 @@ pub const MARGIN: f32 = 8.0;
 pub enum MenuKind {
     Item,
     Canvas,
+    Bookmark,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,13 @@ pub enum MenuAction {
     NewFolder,
     Refresh,
     OpenExplorer,
+    PinToSidebar,
+    UnpinFromSidebar,
+    BookmarkOpen,
+    BookmarkOpenNewTab,
+    BookmarkMoveUp,
+    BookmarkMoveDown,
+    BookmarkRemove,
     MoreOptions,
 }
 
@@ -55,9 +63,21 @@ impl MenuAction {
             Self::OpenExplorer => FileCommand::OpenInExplorer,
             Self::NewFolder => FileCommand::NewFolder,
             Self::Refresh => FileCommand::Refresh,
-            Self::MoreOptions => return None,
+            Self::PinToSidebar | Self::UnpinFromSidebar | Self::BookmarkOpen | Self::BookmarkOpenNewTab | Self::BookmarkMoveUp | Self::BookmarkMoveDown | Self::BookmarkRemove | Self::MoreOptions => {
+                return None
+            }
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuContext {
+    pub selected: usize,
+    pub clipboard_has_files: bool,
+    pub single_folder: bool,
+    pub bookmarked: bool,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,32 +93,59 @@ fn entry(action: MenuAction, label: &'static str, shortcut: &'static str, enable
     MenuEntry { action, label, shortcut, enabled, separator_before }
 }
 
-/// Build the required item or empty-canvas menu. Enablement is capability-only here; callers
-/// refresh clipboard capability before opening and during hover/input.
-pub fn entries(kind: MenuKind, selected: usize, clipboard_has_files: bool) -> Vec<MenuEntry> {
+/// Build the required item, empty-canvas or bookmark menu. Enablement is capability-only here;
+/// callers refresh clipboard capability before opening and during hover/input.
+pub fn entries_for(kind: MenuKind, ctx: MenuContext) -> Vec<MenuEntry> {
     match kind {
-        MenuKind::Item => vec![
-            entry(MenuAction::Open, tr("Open"), "Enter", selected == 1, false),
-            entry(MenuAction::Copy, tr("Copy"), "Ctrl+C", selected > 0, true),
-            entry(MenuAction::Cut, tr("Cut"), "Ctrl+X", selected > 0, false),
-            entry(MenuAction::Paste, tr("Paste"), "Ctrl+V", clipboard_has_files, false),
-            entry(MenuAction::Rename, tr("Rename"), "F2", selected == 1, true),
-            entry(MenuAction::Delete, tr("Delete"), "Del", selected > 0, false),
-            entry(MenuAction::DeletePermanently, tr("Delete permanently"), "Shift+Del", selected > 0, false),
-            entry(MenuAction::CopyPath, tr("Copy path"), "Ctrl+Shift+C", selected > 0, true),
-            entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, false),
-            entry(MenuAction::RevealExplorer, tr("Reveal in Explorer"), "", true, false),
-            entry(MenuAction::MoreOptions, tr("More options"), "", selected > 0, true),
-        ],
-        MenuKind::Canvas => vec![
-            entry(MenuAction::Paste, tr("Paste"), "Ctrl+V", clipboard_has_files, false),
-            entry(MenuAction::NewFolder, tr("New folder"), "Ctrl+Shift+N", true, false),
-            entry(MenuAction::Refresh, tr("Refresh"), "F5", true, false),
-            entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, true),
-            entry(MenuAction::OpenExplorer, tr("Open in Explorer"), "", true, false),
-            entry(MenuAction::MoreOptions, tr("More options"), "", true, true),
+        MenuKind::Item => {
+            let mut out = vec![
+                entry(MenuAction::Open, tr("Open"), "Enter", ctx.selected == 1, false),
+                entry(MenuAction::Copy, tr("Copy"), "Ctrl+C", ctx.selected > 0, true),
+                entry(MenuAction::Cut, tr("Cut"), "Ctrl+X", ctx.selected > 0, false),
+                entry(MenuAction::Paste, tr("Paste"), "Ctrl+V", ctx.clipboard_has_files, false),
+                entry(MenuAction::Rename, tr("Rename"), "F2", ctx.selected == 1, true),
+                entry(MenuAction::Delete, tr("Delete"), "Del", ctx.selected > 0, false),
+                entry(MenuAction::DeletePermanently, tr("Delete permanently"), "Shift+Del", ctx.selected > 0, false),
+                entry(MenuAction::CopyPath, tr("Copy path"), "Ctrl+Shift+C", ctx.selected > 0, true),
+                entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, false),
+                entry(MenuAction::RevealExplorer, tr("Reveal in Explorer"), "", true, false),
+            ];
+            if ctx.selected == 1 && ctx.single_folder {
+                if ctx.bookmarked {
+                    out.push(entry(MenuAction::UnpinFromSidebar, tr("Remove from sidebar"), "", true, false));
+                } else {
+                    out.push(entry(MenuAction::PinToSidebar, tr("Pin to sidebar"), "", true, false));
+                }
+            }
+            out.push(entry(MenuAction::MoreOptions, tr("More options"), "", ctx.selected > 0, true));
+            out
+        }
+        MenuKind::Canvas => {
+            let pin =
+                if ctx.bookmarked { entry(MenuAction::UnpinFromSidebar, tr("Remove from sidebar"), "", true, false) } else { entry(MenuAction::PinToSidebar, tr("Pin to sidebar"), "", true, false) };
+            vec![
+                entry(MenuAction::Paste, tr("Paste"), "Ctrl+V", ctx.clipboard_has_files, false),
+                entry(MenuAction::NewFolder, tr("New folder"), "Ctrl+Shift+N", true, false),
+                entry(MenuAction::Refresh, tr("Refresh"), "F5", true, false),
+                entry(MenuAction::OpenTerminal, tr("Open in Terminal"), "", true, true),
+                entry(MenuAction::OpenExplorer, tr("Open in Explorer"), "", true, false),
+                pin,
+                entry(MenuAction::MoreOptions, tr("More options"), "", true, true),
+            ]
+        }
+        MenuKind::Bookmark => vec![
+            entry(MenuAction::BookmarkOpen, tr("Open"), "", true, false),
+            entry(MenuAction::BookmarkOpenNewTab, tr("Open in new tab"), "", true, false),
+            entry(MenuAction::BookmarkMoveUp, tr("Move up"), "", ctx.can_move_up, true),
+            entry(MenuAction::BookmarkMoveDown, tr("Move down"), "", ctx.can_move_down, false),
+            entry(MenuAction::BookmarkRemove, tr("Remove bookmark"), "", true, true),
         ],
     }
+}
+
+#[allow(dead_code)]
+pub fn entries(kind: MenuKind, selected: usize, clipboard_has_files: bool) -> Vec<MenuEntry> {
+    entries_for(kind, MenuContext { selected, clipboard_has_files, ..Default::default() })
 }
 
 pub fn height(entries: &[MenuEntry]) -> f32 {
@@ -212,13 +259,40 @@ mod tests {
     fn canvas_enablement_matrix() {
         set_lang_english();
         let no = entries(MenuKind::Canvas, 0, false);
-        assert_eq!(no.len(), 6);
+        assert_eq!(no.len(), 7);
         assert!(!no[0].enabled);
         assert!(!no[0].separator_before);
         assert!(no[3].separator_before);
+        assert_eq!(no[5].action, MenuAction::PinToSidebar);
+        assert!(no[5].enabled);
+        let pinned = entries_for(MenuKind::Canvas, MenuContext { bookmarked: true, ..Default::default() });
+        assert_eq!(pinned[5].action, MenuAction::UnpinFromSidebar);
         let yes = entries(MenuKind::Canvas, 2, true);
         assert!(yes[0].enabled);
         assert!(yes.iter().filter(|e| e.action != MenuAction::Paste).all(|e| e.enabled));
+    }
+
+    #[test]
+    fn folder_item_and_bookmark_menus_reflect_pin_and_order_state() {
+        set_lang_english();
+        let folder_unpinned = entries_for(MenuKind::Item, MenuContext { selected: 1, clipboard_has_files: false, single_folder: true, bookmarked: false, ..Default::default() });
+        assert!(folder_unpinned.iter().any(|e| e.action == MenuAction::PinToSidebar && e.enabled));
+        let folder_pinned = entries_for(MenuKind::Item, MenuContext { selected: 1, clipboard_has_files: false, single_folder: true, bookmarked: true, ..Default::default() });
+        assert!(folder_pinned.iter().any(|e| e.action == MenuAction::UnpinFromSidebar && e.enabled));
+        let file_item = entries_for(MenuKind::Item, MenuContext { selected: 1, clipboard_has_files: false, single_folder: false, bookmarked: false, ..Default::default() });
+        assert!(!file_item.iter().any(|e| matches!(e.action, MenuAction::PinToSidebar | MenuAction::UnpinFromSidebar)));
+
+        let bm = entries_for(MenuKind::Bookmark, MenuContext { can_move_up: false, can_move_down: true, ..Default::default() });
+        assert_eq!(
+            bm.iter().map(|e| (e.action, e.enabled)).collect::<Vec<_>>(),
+            vec![
+                (MenuAction::BookmarkOpen, true),
+                (MenuAction::BookmarkOpenNewTab, true),
+                (MenuAction::BookmarkMoveUp, false),
+                (MenuAction::BookmarkMoveDown, true),
+                (MenuAction::BookmarkRemove, true),
+            ]
+        );
     }
 
     #[test]
@@ -243,7 +317,7 @@ mod tests {
         let l = layout(190.0, 140.0, 200.0, 150.0, &e);
         assert!(l.rect.x >= 0.0 && l.rect.w <= 200.0);
         assert!(l.rect.x + l.rect.w <= 200.0 + 0.01);
-        assert_eq!(l.items.len(), 6);
+        assert_eq!(l.items.len(), 7);
     }
 
     #[test]

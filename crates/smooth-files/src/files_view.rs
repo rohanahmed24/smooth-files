@@ -1,9 +1,10 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
-use crate::context_menu::{self, MenuEntry, MenuKind, MenuLayout};
+use crate::context_menu::{self, MenuAction, MenuContext, MenuEntry, MenuKind, MenuLayout};
 use crate::transfer_ui::{CardAction, ConflictDecision, ConflictOutcome, TransferUi};
 use crate::ui::g;
 use smooth_compose::painter::Shared;
 use smooth_compose::{Align, Painter, TextStyle};
+use smooth_core::bookmarks::{same_path, BookmarkList};
 use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::date::Date;
 use smooth_core::files::browse::{Activation, Browser, Entry, Sort, SortKey, Tracker};
@@ -83,6 +84,7 @@ pub enum WorkspacePreview {
     Tabs,
     Split,
     Palette,
+    Bookmarks,
     TransferCard,
     ConflictSheet,
     DndDropHighlight,
@@ -191,6 +193,27 @@ struct Menu {
     layout: MenuLayout,
     focus: usize,
     anchor: (f32, f32),
+    bookmark_index: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarEntry {
+    Place(usize),
+    Bookmark(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarRow {
+    entry: SidebarEntry,
+    y: f32,
+    row: Rect,
+}
+
+#[derive(Clone, Debug)]
+struct SidebarLayout {
+    rows: Vec<SidebarRow>,
+    dividers: Vec<f32>,
+    bookmarks_header: Option<Rect>,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +355,9 @@ pub struct FilesView {
     viewport: std::cell::Cell<(f32, f32)>,
     clipboard_has_files: bool,
     workspace: Workspace,
+    bookmarks: BookmarkList,
+    bookmarks_dirty: bool,
+    session_dirty: bool,
     registry: CommandRegistry,
     palette: Option<PaletteState>,
     split_entries: Vec<Entry>,
@@ -370,6 +396,9 @@ impl FilesView {
         Self {
             browser: Browser::new(folder.clone()),
             workspace: Workspace::new(folder),
+            bookmarks: BookmarkList::new(),
+            bookmarks_dirty: false,
+            session_dirty: false,
             registry: CommandRegistry::new(),
             palette: None,
             split_entries: Vec::new(),
@@ -414,6 +443,53 @@ impl FilesView {
         self.clipboard_owner = owner;
     }
 
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    pub fn bookmarks(&self) -> &BookmarkList {
+        &self.bookmarks
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.workspace.is_split()
+    }
+
+    pub fn split_path(&self) -> &Path {
+        &self.split_path
+    }
+
+    pub fn take_session_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.session_dirty)
+    }
+
+    pub fn take_bookmarks_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.bookmarks_dirty)
+    }
+
+    /// Install a restored workspace session and bookmark list on startup without firing dirty flags.
+    pub fn restore_session(&mut self, mut workspace: Workspace, bookmarks: BookmarkList) {
+        if workspace.is_split() {
+            workspace.set_active_pane(0);
+            if let Some(right) = workspace.pane(1) {
+                self.split_path = right.active_path().to_path_buf();
+            }
+        }
+        let active_path = workspace.active_path().to_path_buf();
+        let active_sort = workspace.active_pane().sort;
+        self.browser = Browser::new(active_path.clone());
+        self.browser.set_sort(active_sort);
+        if !workspace.is_split() {
+            self.split_path = active_path;
+            self.split_entries.clear();
+        }
+        self.workspace = workspace;
+        self.bookmarks = bookmarks;
+        self.scroll_top = 0;
+        self.session_dirty = false;
+        self.bookmarks_dirty = false;
+    }
+
     /// Host refreshes this capability before Press/Key instead of waiting for WM_CLIPBOARDUPDATE.
     /// If a menu is open, rebuild it in place and keep focus on the same action when still enabled.
     pub fn set_clipboard_has_files(&mut self, on: bool) -> bool {
@@ -421,11 +497,11 @@ impl FilesView {
             return false;
         }
         self.clipboard_has_files = on;
-        if self.menu.is_some() {
-            let selected = self.selected_paths().len();
+        if let Some((kind, bookmark_index)) = self.menu.as_ref().map(|m| (m.kind, m.bookmark_index)) {
+            let ctx = self.menu_context(kind, bookmark_index);
             if let Some(menu) = self.menu.as_mut() {
                 let focused = menu.entries.get(menu.focus).map(|e| e.action);
-                menu.entries = context_menu::entries(menu.kind, selected, on);
+                menu.entries = context_menu::entries_for(menu.kind, ctx);
                 menu.focus = focused.and_then(|action| menu.entries.iter().position(|e| e.action == action && e.enabled)).or_else(|| context_menu::first_enabled(&menu.entries)).unwrap_or(0);
             }
         }
@@ -619,6 +695,14 @@ impl FilesView {
                 zones.push(DropZone { rect: (sidebar + 8.0, rows_y + line as f32 * ROW_H + 1.0, (w - sidebar - 16.0).max(0.0), ROW_H - 2.0), folder: entry.path.clone() });
             }
         }
+        let side_layout = self.sidebar_layout(w, h);
+        for item in &side_layout.rows {
+            if let SidebarEntry::Bookmark(index) = item.entry {
+                if let Some(bm) = self.bookmarks.items().get(index) {
+                    zones.push(DropZone { rect: (item.row.x, item.row.y, item.row.w, item.row.h), folder: bm.path.clone() });
+                }
+            }
+        }
         zones.push(DropZone { rect: (sidebar, rows_y, (w - sidebar).max(0.0), (h - STATUS - rows_y).max(0.0)), folder: self.browser.folder().to_path_buf() });
         zones
     }
@@ -678,6 +762,13 @@ impl FilesView {
                     palette.focus = 0;
                 }
                 self.refresh_palette();
+            }
+            WorkspacePreview::Bookmarks => {
+                self.bookmarks = BookmarkList::new();
+                self.bookmarks.add(PathBuf::from(r"C:\Projects\smooth"), None);
+                self.bookmarks.add(PathBuf::from(r"C:\Projects\design"), None);
+                self.bookmarks.add(PathBuf::from(r"C:\Users\Ada\প্রকল্প নথি"), None);
+                self.bookmarks.add(PathBuf::from(r"C:\Users\Ada\বাংলা ডকুমেন্টস ও নোটস"), None);
             }
             WorkspacePreview::TransferCard => {
                 self.transfer = TransferUi::default();
@@ -905,7 +996,10 @@ impl FilesView {
         self.palette = None;
         self.location_focus = false;
         self.location_text.clear();
-        self.workspace.set_active_path(&folder);
+        if self.workspace.active_path() != folder {
+            self.workspace.set_active_path(&folder);
+            self.session_dirty = true;
+        }
         let changed = self.browser.folder() != folder;
         self.browser.navigate(folder.clone());
         if changed {
@@ -934,7 +1028,10 @@ impl FilesView {
         match result {
             Ok(rows) => {
                 self.browser.navigate(folder.clone());
-                self.workspace.set_active_path(&folder);
+                if self.workspace.active_path() != folder {
+                    self.workspace.set_active_path(&folder);
+                    self.session_dirty = true;
+                }
                 self.snap_cursor = reveal.is_some();
                 if let Some(reveal) = reveal {
                     self.browser.reveal(reveal);
@@ -1075,6 +1172,63 @@ impl FilesView {
         }
     }
 
+    /// Shared sidebar geometry for painting, hit-testing and drop zones:
+    /// Quick Access -> (subtle hairline + Bookmarks when non-empty) -> (subtle hairline + Drives).
+    fn sidebar_layout(&self, w: f32, h: f32) -> SidebarLayout {
+        let sidebar = Self::sidebar_width(w);
+        let bottom = h - STATUS;
+        let mut y = HEADER + TOOLBAR + 8.0;
+        let mut rows = Vec::new();
+        let mut dividers = Vec::new();
+        let mut bookmarks_header = None;
+
+        for (index, place) in self.places.iter().enumerate() {
+            if matches!(place.kind, PlaceKind::Drive(_)) {
+                continue;
+            }
+            if y >= bottom {
+                break;
+            }
+            rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
+            y += ROW_H;
+        }
+
+        if !self.bookmarks.is_empty() {
+            if !rows.is_empty() && y + 6.0 < bottom {
+                dividers.push(y + 3.0);
+                y += 10.0;
+            }
+            if y + 20.0 < bottom {
+                bookmarks_header = Some(rect(16.0, y, (sidebar - 32.0).max(0.0), 20.0));
+                y += 24.0;
+            }
+            for index in 0..self.bookmarks.len() {
+                if y >= bottom {
+                    break;
+                }
+                rows.push(SidebarRow { entry: SidebarEntry::Bookmark(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
+                y += ROW_H;
+            }
+        }
+
+        let drives: Vec<usize> = self.places.iter().enumerate().filter(|(_, p)| matches!(p.kind, PlaceKind::Drive(_))).map(|(i, _)| i).collect();
+        if !drives.is_empty() {
+            if (!rows.is_empty() || bookmarks_header.is_some()) && y + 6.0 < bottom {
+                dividers.push(y + 3.0);
+                y += 10.0;
+            }
+            for index in drives {
+                if y >= bottom {
+                    break;
+                }
+                rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
+                y += ROW_H;
+            }
+        }
+
+        SidebarLayout { rows, dividers, bookmarks_header }
+    }
+
     fn view_range(&self, rows: usize) -> Range<usize> {
         let total = self.browser.visible_indices().len();
         let max = total.saturating_sub(rows);
@@ -1212,27 +1366,56 @@ impl FilesView {
             };
             if let Some(key) = key {
                 self.browser.toggle_sort(key);
+                self.workspace.set_sort(self.browser.sort());
+                self.session_dirty = true;
                 return Outcome::Changed;
             }
         }
         if self.body() == Body::Error && Self::error_button(w).contains(x, y) {
             return Outcome::Explore { path: self.browser.folder().to_path_buf(), select: None };
         }
-        // Sidebar places.
+        // Sidebar places and bookmarks (shared layout with paint).
         if x < sidebar && y >= HEADER + TOOLBAR && y < h - STATUS {
-            let top = HEADER + TOOLBAR + 8.0;
-            for (index, place) in self.places.iter().enumerate() {
-                let py = top + index as f32 * ROW_H;
-                if y >= py && y < py + ROW_H {
-                    let folder = self.browser.folder();
-                    if place.path != folder {
-                        let path = place.path.clone();
-                        self.browser.navigate(path.clone());
-                        self.scroll_top = 0;
-                        self.filter_focus = false;
-                        return Outcome::Navigate(path);
+            let layout = self.sidebar_layout(w, h);
+            for item in layout.rows {
+                if y >= item.y && y < item.y + ROW_H {
+                    match item.entry {
+                        SidebarEntry::Place(index) => {
+                            if right {
+                                return Outcome::Changed;
+                            }
+                            if let Some(place) = self.places.get(index) {
+                                let path = place.path.clone();
+                                if !same_path(&path, self.browser.folder()) {
+                                    self.browser.navigate(path.clone());
+                                    self.workspace.set_active_path(&path);
+                                    self.session_dirty = true;
+                                    self.scroll_top = 0;
+                                    self.filter_focus = false;
+                                    return Outcome::Navigate(path);
+                                }
+                            }
+                            return Outcome::Changed;
+                        }
+                        SidebarEntry::Bookmark(index) => {
+                            if right {
+                                self.open_bookmark_menu_at(index, x, y, w, h);
+                                return Outcome::Changed;
+                            }
+                            if let Some(bm) = self.bookmarks.items().get(index) {
+                                let path = bm.path.clone();
+                                if !same_path(&path, self.browser.folder()) {
+                                    self.browser.navigate(path.clone());
+                                    self.workspace.set_active_path(&path);
+                                    self.session_dirty = true;
+                                    self.scroll_top = 0;
+                                    self.filter_focus = false;
+                                    return Outcome::Navigate(path);
+                                }
+                            }
+                            return Outcome::Changed;
+                        }
                     }
-                    return Outcome::Changed;
                 }
             }
         }
@@ -1385,12 +1568,50 @@ impl FilesView {
         self.open_menu_at(MenuKind::Item, x, y, w, h);
     }
 
-    fn open_menu_at(&mut self, kind: MenuKind, x: f32, y: f32, w: f32, h: f32) {
+    fn selected_single_folder(&self) -> Option<PathBuf> {
+        let paths = self.selected_paths();
+        if paths.len() != 1 {
+            return None;
+        }
+        let target = &paths[0];
+        self.browser.entries().iter().find(|e| e.folder && e.path == *target).map(|e| e.path.clone())
+    }
+
+    fn menu_context(&self, kind: MenuKind, bookmark_index: Option<usize>) -> MenuContext {
         let selected = self.selected_paths().len();
-        let entries = context_menu::entries(kind, selected, self.clipboard_has_files);
+        let single_folder_path = if kind == MenuKind::Item { self.selected_single_folder() } else { None };
+        let bookmarked = match kind {
+            MenuKind::Item => single_folder_path.as_deref().is_some_and(|p| self.bookmarks.contains(p)),
+            MenuKind::Canvas => self.bookmarks.contains(self.browser.folder()),
+            MenuKind::Bookmark => false,
+        };
+        let (can_move_up, can_move_down) = match (kind, bookmark_index) {
+            (MenuKind::Bookmark, Some(idx)) => (idx > 0 && idx < self.bookmarks.len(), idx + 1 < self.bookmarks.len()),
+            _ => (false, false),
+        };
+        MenuContext { selected, clipboard_has_files: self.clipboard_has_files, single_folder: single_folder_path.is_some(), bookmarked, can_move_up, can_move_down }
+    }
+
+    fn open_menu_at(&mut self, kind: MenuKind, x: f32, y: f32, w: f32, h: f32) {
+        let ctx = self.menu_context(kind, None);
+        let entries = context_menu::entries_for(kind, ctx);
         let layout = context_menu::layout(x, y, w, h, &entries);
         let focus = context_menu::first_enabled(&entries).unwrap_or(0);
-        self.menu = Some(Menu { kind, entries, layout, focus, anchor: (x, y) });
+        self.menu = Some(Menu { kind, entries, layout, focus, anchor: (x, y), bookmark_index: None });
+        self.filter_focus = false;
+        self.location_focus = false;
+        self.location_text.clear();
+    }
+
+    fn open_bookmark_menu_at(&mut self, index: usize, x: f32, y: f32, w: f32, h: f32) {
+        if index >= self.bookmarks.len() {
+            return;
+        }
+        let ctx = self.menu_context(MenuKind::Bookmark, Some(index));
+        let entries = context_menu::entries_for(MenuKind::Bookmark, ctx);
+        let layout = context_menu::layout(x, y, w, h, &entries);
+        let focus = context_menu::first_enabled(&entries).unwrap_or(0);
+        self.menu = Some(Menu { kind: MenuKind::Bookmark, entries, layout, focus, anchor: (x, y), bookmark_index: Some(index) });
         self.filter_focus = false;
         self.location_focus = false;
         self.location_text.clear();
@@ -1409,13 +1630,87 @@ impl FilesView {
         let action = entry.action;
         let kind = menu.kind;
         let anchor = menu.anchor;
+        let bookmark_index = menu.bookmark_index;
         self.menu = None;
-        if action == crate::context_menu::MenuAction::MoreOptions {
-            let (paths, folder) = match kind {
-                MenuKind::Item => (self.selected_paths(), self.browser.folder().to_path_buf()),
-                MenuKind::Canvas => (Vec::new(), self.browser.folder().to_path_buf()),
-            };
-            return Outcome::ShellMenu { paths, folder, x: anchor.0, y: anchor.1 };
+        match action {
+            MenuAction::MoreOptions => {
+                let (paths, folder) = match kind {
+                    MenuKind::Item => (self.selected_paths(), self.browser.folder().to_path_buf()),
+                    MenuKind::Canvas | MenuKind::Bookmark => (Vec::new(), self.browser.folder().to_path_buf()),
+                };
+                return Outcome::ShellMenu { paths, folder, x: anchor.0, y: anchor.1 };
+            }
+            MenuAction::PinToSidebar => {
+                let target = match kind {
+                    MenuKind::Item => self.selected_single_folder(),
+                    MenuKind::Canvas => Some(self.browser.folder().to_path_buf()),
+                    MenuKind::Bookmark => None,
+                };
+                if let Some(path) = target {
+                    if self.bookmarks.add(path, None) {
+                        self.bookmarks_dirty = true;
+                        return Outcome::Changed;
+                    }
+                }
+                return Outcome::None;
+            }
+            MenuAction::UnpinFromSidebar => {
+                let target = match kind {
+                    MenuKind::Item => self.selected_single_folder(),
+                    MenuKind::Canvas => Some(self.browser.folder().to_path_buf()),
+                    MenuKind::Bookmark => None,
+                };
+                if let Some(path) = target {
+                    if self.bookmarks.remove(&path) {
+                        self.bookmarks_dirty = true;
+                        return Outcome::Changed;
+                    }
+                }
+                return Outcome::None;
+            }
+            MenuAction::BookmarkOpen => {
+                let Some(path) = bookmark_index.and_then(|i| self.bookmarks.items().get(i)).map(|b| b.path.clone()) else {
+                    return Outcome::None;
+                };
+                if !same_path(&path, self.browser.folder()) {
+                    self.browser.navigate(path.clone());
+                    self.workspace.set_active_path(&path);
+                    self.session_dirty = true;
+                    return self.finish_navigation(path);
+                }
+                return Outcome::Changed;
+            }
+            MenuAction::BookmarkOpenNewTab => {
+                let Some(path) = bookmark_index.and_then(|i| self.bookmarks.items().get(i)).map(|b| b.path.clone()) else {
+                    return Outcome::None;
+                };
+                self.workspace.open_tab(path.clone());
+                self.session_dirty = true;
+                self.browser.navigate(path.clone());
+                return self.finish_navigation(path);
+            }
+            MenuAction::BookmarkMoveUp => {
+                if bookmark_index.is_some_and(|i| self.bookmarks.move_up(i)) {
+                    self.bookmarks_dirty = true;
+                    return Outcome::Changed;
+                }
+                return Outcome::None;
+            }
+            MenuAction::BookmarkMoveDown => {
+                if bookmark_index.is_some_and(|i| self.bookmarks.move_down(i)) {
+                    self.bookmarks_dirty = true;
+                    return Outcome::Changed;
+                }
+                return Outcome::None;
+            }
+            MenuAction::BookmarkRemove => {
+                if bookmark_index.and_then(|i| self.bookmarks.remove_at(i)).is_some() {
+                    self.bookmarks_dirty = true;
+                    return Outcome::Changed;
+                }
+                return Outcome::None;
+            }
+            _ => {}
         }
         match action.command() {
             Some(command) => self.dispatch_command(command),
@@ -1487,9 +1782,17 @@ impl FilesView {
         self.refresh_palette();
     }
 
+    fn palette_label(&self, key: &'static str) -> &'static str {
+        if key == "Pin to sidebar" && self.bookmarks.contains(self.browser.folder()) {
+            tr("Remove from sidebar")
+        } else {
+            tr(key)
+        }
+    }
+
     fn refresh_palette(&mut self) {
         let query = self.palette.as_ref().map(|p| p.query.clone()).unwrap_or_default();
-        let matches = self.registry.search(&query, |key| tr(key).into());
+        let matches = self.registry.search(&query, |key| self.palette_label(key).into());
         if let Some(palette) = self.palette.as_mut() {
             palette.matches = matches;
             if palette.matches.is_empty() {
@@ -1552,6 +1855,9 @@ impl FilesView {
 
     fn activate_workspace_tab(&mut self, index: usize) -> Outcome {
         let changed = self.workspace.activate_tab(index);
+        if changed {
+            self.session_dirty = true;
+        }
         let path = self.workspace.active_path().to_path_buf();
         if path != self.browser.folder() {
             self.browser.navigate(path.clone());
@@ -1570,6 +1876,7 @@ impl FilesView {
         if self.workspace.close_tab(index).is_none() {
             return Outcome::None;
         }
+        self.session_dirty = true;
         let path = self.workspace.active_path().to_path_buf();
         if path != self.browser.folder() {
             self.browser.navigate(path.clone());
@@ -1586,6 +1893,7 @@ impl FilesView {
             WorkspaceCommand::NewTab => {
                 let path = self.browser.folder().to_path_buf();
                 self.workspace.open_tab(path);
+                self.session_dirty = true;
                 Outcome::Changed
             }
             WorkspaceCommand::CloseTab => {
@@ -1597,6 +1905,7 @@ impl FilesView {
                 if self.workspace.cycle_tab(forward).is_none() {
                     return Outcome::None;
                 }
+                self.session_dirty = true;
                 let path = self.workspace.active_path().to_path_buf();
                 if path != self.browser.folder() {
                     self.browser.navigate(path.clone());
@@ -1618,6 +1927,7 @@ impl FilesView {
             WorkspaceCommand::ToggleSplit => {
                 let was_split = self.workspace.is_split();
                 let mode = self.workspace.toggle_split();
+                self.session_dirty = true;
                 if !was_split && mode.is_split() {
                     let path = self.browser.folder().to_path_buf();
                     self.split_path = path.clone();
@@ -1642,12 +1952,19 @@ impl FilesView {
             WorkspaceCommand::PinTab => {
                 let index = self.workspace.active_pane().active;
                 if self.workspace.toggle_pin(index) {
+                    self.session_dirty = true;
                     Outcome::Changed
                 } else {
                     Outcome::None
                 }
             }
             WorkspaceCommand::RenameTab => Outcome::None,
+            WorkspaceCommand::ToggleBookmark => {
+                let path = self.browser.folder().to_path_buf();
+                let _ = self.bookmarks.toggle(path);
+                self.bookmarks_dirty = true;
+                Outcome::Changed
+            }
         }
     }
 
@@ -1685,6 +2002,7 @@ impl FilesView {
         if self.tab_plus_rect(w).contains(x, y) {
             let path = self.browser.folder().to_path_buf();
             self.workspace.open_tab(path);
+            self.session_dirty = true;
             return Outcome::Changed;
         }
         for tab in self.tab_boxes(w) {
@@ -1720,6 +2038,13 @@ impl FilesView {
         let (ax, ay) = match kind {
             MenuKind::Item => (w * 0.46, 150.0),
             MenuKind::Canvas => (w * 0.58, 140.0),
+            MenuKind::Bookmark => {
+                if self.bookmarks.is_empty() {
+                    self.preview_workspace(WorkspacePreview::Bookmarks, w, h);
+                }
+                self.open_bookmark_menu_at(0, 120.0, 310.0, w, h);
+                return;
+            }
         };
         self.open_menu_at(kind, ax, ay, w, h);
     }
@@ -2369,42 +2694,75 @@ impl FilesView {
             text!("×", Self::filter_clear_rect(w), 14.0, 500, pal.dim, Align::Center);
         }
 
-        // Sidebar with distinct glyphs, active pill and drive divider.
+        // Sidebar with Quick Access, optional Bookmarks section, and Drives separated by hairlines.
         let side = rect(0.0, HEADER + TOOLBAR, sidebar, (h - HEADER - TOOLBAR - STATUS).max(0.0));
         p.fill(side, 0.0, skin.sidebar);
-        let top = HEADER + TOOLBAR + 8.0;
+        let side_layout = self.sidebar_layout(w, h);
         p.clip(side);
-        let mut drive_seen = false;
-        for (index, place) in self.places.iter().enumerate() {
-            let y = top + index as f32 * ROW_H;
-            if y > h - STATUS {
-                break;
+        for divider_y in &side_layout.dividers {
+            p.fill(rect(14.0, *divider_y, (sidebar - 28.0).max(0.0), 1.0), 0.0, skin.line);
+        }
+        if let Some(header_rect) = side_layout.bookmarks_header {
+            let section_color = if self.high_contrast { pal.dim } else { pal.dim.alpha(0.76) };
+            let title = fit_text(p, &tr("Bookmarks").to_uppercase(), 10.5, 600, header_rect.w);
+            text!(&title, header_rect, 10.5, 600, section_color, Align::Left);
+        }
+        for item in &side_layout.rows {
+            let y = item.y;
+            let row = item.row;
+            match item.entry {
+                SidebarEntry::Place(index) => {
+                    let Some(place) = self.places.get(index) else { continue };
+                    let selected = same_path(&place.path, self.browser.folder());
+                    if selected {
+                        p.fill(row, 8.0, if self.high_contrast { pal.well } else { skin.selected });
+                        p.fill(rect(8.0, y + 5.0, 3.0, ROW_H - 14.0), 1.5, pal.accent);
+                    } else if hovered(row) {
+                        p.fill(row, 8.0, if self.high_contrast { pal.raised } else { skin.hover });
+                    }
+                    let icon_color = if selected { pal.text } else { pal.dim };
+                    p.icon(place_glyph(&place.kind), rect(16.0, y, 22.0, ROW_H - 4.0), 14.0, icon_color);
+                    let label: String = match place.kind {
+                        PlaceKind::Known(Known::Home) => tr("Home").into(),
+                        PlaceKind::Known(Known::Desktop) => tr("Desktop").into(),
+                        PlaceKind::Known(Known::Downloads) => tr("Downloads").into(),
+                        PlaceKind::Known(Known::Documents) => tr("Documents").into(),
+                        PlaceKind::Known(Known::Pictures) => tr("Pictures").into(),
+                        PlaceKind::Drive(c) => format!("{c}:"),
+                    };
+                    let weight = if selected { 600 } else { 400 };
+                    let label_w = (sidebar - 60.0).max(0.0);
+                    let shown = fit_text(p, &label, 12.5, weight, label_w);
+                    text!(&shown, rect(44.0, y, label_w, ROW_H - 4.0), 12.5, weight, if selected { pal.text } else { pal.dim }, Align::Left);
+                }
+                SidebarEntry::Bookmark(index) => {
+                    let Some(bm) = self.bookmarks.items().get(index) else { continue };
+                    let selected = same_path(&bm.path, self.browser.folder());
+                    let is_drop = self.drop_highlight.as_deref().is_some_and(|d| same_path(d, &bm.path));
+                    if selected {
+                        p.fill(row, 8.0, if self.high_contrast { pal.well } else { skin.selected });
+                        p.fill(rect(8.0, y + 5.0, 3.0, ROW_H - 14.0), 1.5, pal.accent);
+                    } else if hovered(row) {
+                        p.fill(row, 8.0, if self.high_contrast { pal.raised } else { skin.hover });
+                    }
+                    if is_drop {
+                        p.fill(row, 8.0, pal.accent.alpha(if pal.dark { 0.22 } else { 0.12 }));
+                        p.stroke(row, 8.0, 1.5, pal.accent);
+                    }
+                    let icon_color = if selected {
+                        pal.accent
+                    } else if self.high_contrast {
+                        pal.text
+                    } else {
+                        pal.dim
+                    };
+                    p.icon(g::PIN, rect(16.0, y, 22.0, ROW_H - 4.0), 13.0, icon_color);
+                    let weight = if selected { 600 } else { 400 };
+                    let label_w = (sidebar - 60.0).max(0.0);
+                    let shown = fit_text(p, &bm.display_title(), 12.5, weight, label_w);
+                    text!(&shown, rect(44.0, y, label_w, ROW_H - 4.0), 12.5, weight, if selected { pal.text } else { pal.dim }, Align::Left);
+                }
             }
-            let is_drive = matches!(place.kind, PlaceKind::Drive(_));
-            if is_drive && !drive_seen {
-                p.fill(rect(14.0, y - 4.0, (sidebar - 28.0).max(0.0), 1.0), 0.0, skin.line);
-                drive_seen = true;
-            }
-            let selected = place.path == self.browser.folder();
-            let row = rect(8.0, y, sidebar - 16.0, ROW_H - 4.0);
-            if selected {
-                p.fill(row, 8.0, if self.high_contrast { pal.well } else { skin.selected });
-                p.fill(rect(8.0, y + 5.0, 3.0, ROW_H - 14.0), 1.5, pal.accent);
-            } else if hovered(row) {
-                p.fill(row, 8.0, if self.high_contrast { pal.raised } else { skin.hover });
-            }
-            let icon_color = if selected { pal.text } else { pal.dim };
-            p.icon(place_glyph(&place.kind), rect(16.0, y, 22.0, ROW_H - 4.0), 14.0, icon_color);
-            let label: String = match place.kind {
-                PlaceKind::Known(Known::Home) => tr("Home").into(),
-                PlaceKind::Known(Known::Desktop) => tr("Desktop").into(),
-                PlaceKind::Known(Known::Downloads) => tr("Downloads").into(),
-                PlaceKind::Known(Known::Documents) => tr("Documents").into(),
-                PlaceKind::Known(Known::Pictures) => tr("Pictures").into(),
-                PlaceKind::Drive(c) => format!("{c}:"),
-            };
-            let weight = if selected { 600 } else { 400 };
-            text!(&label, rect(44.0, y, sidebar - 52.0, ROW_H - 4.0), 12.5, weight, if selected { pal.text } else { pal.dim }, Align::Left);
         }
         p.unclip();
         p.fill(rect(sidebar, HEADER + TOOLBAR, 1.0, h - HEADER - TOOLBAR), 0.0, skin.line);
@@ -3027,7 +3385,7 @@ impl FilesView {
             } else if self.hover.is_some_and(|(mx, my)| row.contains(mx, my)) {
                 p.fill(row, 9.0, skin.hover);
             }
-            let label = tr(spec.label);
+            let label = self.palette_label(spec.label);
             let keycap_w = if spec.shortcut.is_empty() { 0.0 } else { (p.measure(spec.shortcut, 10.5, 500).max(0.0) + 18.0).min(96.0) };
             let label_w = (row.w - 28.0 - if keycap_w > 0.0 { keycap_w + 14.0 } else { 0.0 }).max(0.0);
             let base = if focused && self.high_contrast { pal.on_accent } else { pal.text };
@@ -3105,6 +3463,9 @@ fn fit_text(p: &Painter, text: &str, size: f32, weight: u16, max_width: f32) -> 
             break;
         }
         out.push(ch);
+    }
+    while out.ends_with('\u{09CD}') || out.ends_with(' ') {
+        out.pop();
     }
     out.push('…');
     out
@@ -3642,6 +4003,7 @@ mod tests {
                 context_menu::MenuAction::Refresh,
                 context_menu::MenuAction::OpenTerminal,
                 context_menu::MenuAction::OpenExplorer,
+                context_menu::MenuAction::PinToSidebar,
                 context_menu::MenuAction::MoreOptions,
             ]
         );
@@ -3993,5 +4355,92 @@ mod tests {
         let row = Row { name: "note.txt".into(), path: other.join("note.txt"), folder: false, size: Some(4), modified: None };
         assert!(view.apply_split_listing(&other, vec![row]));
         assert_eq!(view.split_entries.len(), 1);
+    }
+
+    #[test]
+    fn bookmarks_section_is_hidden_when_empty_and_placed_between_quick_access_and_drives() {
+        let mut view = FilesView::fixture();
+        let empty = view.sidebar_layout(1000.0, 680.0);
+        assert!(empty.bookmarks_header.is_none());
+        assert_eq!(empty.dividers.len(), 1);
+        assert!(empty.rows.iter().all(|r| matches!(r.entry, SidebarEntry::Place(_))));
+
+        view.preview_workspace(WorkspacePreview::Bookmarks, 1000.0, 680.0);
+        let filled = view.sidebar_layout(1000.0, 680.0);
+        assert!(filled.bookmarks_header.is_some());
+        assert_eq!(filled.dividers.len(), 2);
+        let first_bm = filled.rows.iter().position(|r| matches!(r.entry, SidebarEntry::Bookmark(_))).unwrap();
+        let last_bm = filled.rows.iter().rposition(|r| matches!(r.entry, SidebarEntry::Bookmark(_))).unwrap();
+        assert!(first_bm > 0);
+        assert!(last_bm + 1 < filled.rows.len());
+        assert!(matches!(filled.rows[last_bm + 1].entry, SidebarEntry::Place(i) if matches!(view.places[i].kind, PlaceKind::Drive(_))));
+    }
+
+    #[test]
+    fn bookmark_menus_pin_unpin_reorder_open_and_palette_toggle_work() {
+        let mut view = FilesView::fixture();
+        // Right-click folder item ("design") -> Pin to sidebar.
+        select_entry(&mut view, "design");
+        view.open_menu_at(MenuKind::Item, 300.0, 200.0, 1000.0, 680.0);
+        let pin_idx = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::PinToSidebar).expect("folder item has Pin to sidebar");
+        assert_eq!(view.activate_menu_index(pin_idx), Outcome::Changed);
+        assert!(view.take_bookmarks_dirty());
+        let design = entry_path(&view, "design");
+        assert!(view.bookmarks.contains(&design));
+
+        // Re-opening folder item menu now offers Remove from sidebar.
+        view.open_menu_at(MenuKind::Item, 300.0, 200.0, 1000.0, 680.0);
+        assert!(view.menu.as_ref().unwrap().entries.iter().any(|e| e.action == MenuAction::UnpinFromSidebar));
+        view.menu = None;
+
+        // Canvas menu pins current folder.
+        view.open_menu_at(MenuKind::Canvas, 400.0, 260.0, 1000.0, 680.0);
+        let canvas_pin = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::PinToSidebar).expect("canvas has Pin to sidebar");
+        assert_eq!(view.activate_menu_index(canvas_pin), Outcome::Changed);
+        assert!(view.take_bookmarks_dirty());
+        assert_eq!(view.bookmarks.len(), 2);
+
+        // Bookmark context menu: Move up on index 1, Open in new tab, Remove.
+        view.open_bookmark_menu_at(1, 80.0, 320.0, 1000.0, 680.0);
+        let move_up = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::BookmarkMoveUp).unwrap();
+        assert_eq!(view.activate_menu_index(move_up), Outcome::Changed);
+        assert!(view.take_bookmarks_dirty());
+        assert_eq!(view.bookmarks.items()[0].path, view.folder());
+
+        view.open_bookmark_menu_at(1, 80.0, 354.0, 1000.0, 680.0);
+        let open_new = view.menu.as_ref().unwrap().entries.iter().position(|e| e.action == MenuAction::BookmarkOpenNewTab).unwrap();
+        assert_eq!(view.activate_menu_index(open_new), Outcome::Navigate(design.clone()));
+        assert!(view.take_session_dirty());
+        assert_eq!(view.workspace.active_pane().tabs.len(), 2);
+        assert_eq!(view.folder(), design.as_path());
+
+        // Command palette toggles current folder ("design") out of bookmarks.
+        assert_eq!(view.palette_label("Pin to sidebar"), tr("Remove from sidebar"));
+        assert_eq!(view.dispatch_workspace_command(WorkspaceCommand::ToggleBookmark), Outcome::Changed);
+        assert!(view.take_bookmarks_dirty());
+        assert!(!view.bookmarks.contains(&design));
+        assert_eq!(view.palette_label("Pin to sidebar"), tr("Pin to sidebar"));
+    }
+
+    #[test]
+    fn restore_session_applies_tabs_sort_split_and_bookmarks() {
+        let mut ws = Workspace::new(PathBuf::from(r"C:\Projects\smooth"));
+        ws.pin_tab(0, true);
+        ws.open_tab(PathBuf::from(r"C:\Projects\design"));
+        ws.set_sort(Sort { key: SortKey::Size, ascending: false });
+        ws.toggle_split();
+        ws.pane_mut(1).unwrap().set_active_path(&PathBuf::from(r"C:\Projects\right"));
+        let mut bm = BookmarkList::new();
+        bm.add(PathBuf::from(r"C:\Users\Ada\প্রকল্প নথি"), None);
+
+        let mut view = FilesView::new(PathBuf::from(r"C:\Fallback"));
+        view.restore_session(ws, bm);
+        assert_eq!(view.folder(), Path::new(r"C:\Projects\design"));
+        assert_eq!(view.browser.sort(), Sort { key: SortKey::Size, ascending: false });
+        assert!(view.is_split());
+        assert_eq!(view.split_path(), Path::new(r"C:\Projects\right"));
+        assert_eq!(view.bookmarks.len(), 1);
+        assert!(!view.take_session_dirty());
+        assert!(!view.take_bookmarks_dirty());
     }
 }

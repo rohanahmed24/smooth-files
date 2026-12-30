@@ -303,6 +303,51 @@ impl Workspace {
         self.active_pane_mut().set_cursor(cursor);
     }
 
+    /// Drop tabs whose folder no longer exists while preserving surviving tabs, pinned flags,
+    /// custom titles, sort order and split panes. Guarantees at least one valid tab per pane by
+    /// falling back to `fallback` when every tab in a pane is missing.
+    pub fn sanitize_paths(&mut self, fallback: &Path, mut exists: impl FnMut(&Path) -> bool) -> bool {
+        let mut changed = false;
+        let mut next_id = self.next_tab_id;
+        for pane in &mut self.panes {
+            let old_active_id = pane.tabs.get(pane.active).map(|t| t.id);
+            let old_active_index = pane.active;
+            let before_len = pane.tabs.len();
+            pane.tabs.retain(|tab| exists(&tab.path));
+            if pane.tabs.len() != before_len {
+                changed = true;
+            }
+            if pane.tabs.is_empty() {
+                let id = next_id;
+                next_id = next_id.saturating_add(1);
+                pane.tabs.push(Tab::new(id, fallback.to_path_buf()));
+                pane.active = 0;
+                pane.selection.clear();
+                pane.cursor = None;
+                changed = true;
+            } else if let Some(pos) = old_active_id.and_then(|id| pane.tabs.iter().position(|t| t.id == id)) {
+                pane.active = pos;
+            } else {
+                pane.active = old_active_index.min(pane.tabs.len() - 1);
+                pane.selection.clear();
+                pane.cursor = None;
+            }
+        }
+        self.next_tab_id = next_id;
+        changed
+    }
+
+    /// Activate an existing tab in the active pane matching `path` (Windows case-insensitively),
+    /// or open a new tab for `path` without disturbing saved tabs.
+    pub fn activate_or_open_tab(&mut self, path: PathBuf) -> TabId {
+        if let Some(index) = self.active_pane().tabs.iter().position(|tab| crate::bookmarks::same_path(&tab.path, &path)) {
+            self.active_pane_mut().active = index;
+            self.active_pane().tabs[index].id
+        } else {
+            self.open_tab(path)
+        }
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             version: SESSION_VERSION,
@@ -607,6 +652,7 @@ pub enum WorkspaceCommand {
     Redo,
     PinTab,
     RenameTab,
+    ToggleBookmark,
 }
 
 impl WorkspaceCommand {
@@ -711,6 +757,7 @@ impl CommandRegistry {
             work(WorkspaceCommand::Redo, "Redo", FileActions, "Ctrl+Y", &["repeat", "history"]),
             work(WorkspaceCommand::PinTab, "Pin tab", TabsPanes, "", &["pin", "unpin", "tab"]),
             work(WorkspaceCommand::RenameTab, "Rename tab", TabsPanes, "", &["title", "tab"]),
+            work(WorkspaceCommand::ToggleBookmark, "Pin to sidebar", Navigation, "", &["bookmark", "pin", "unpin", "remove", "sidebar", "favorite"]),
             file(FileCommand::Open, "Open", Navigation, "Enter", &["enter", "item"]),
             file(FileCommand::NavigateBack, "Back", Navigation, "Alt+Left", &["history", "previous"]),
             file(FileCommand::NavigateForward, "Forward", Navigation, "Alt+Right", &["history", "next"]),
@@ -1141,5 +1188,44 @@ mod tests {
         assert_eq!(capped.undo().unwrap().label, "two");
         assert!(capped.undo().is_none());
         assert_eq!(capped.redo().unwrap().label, "two");
+    }
+
+    #[test]
+    fn sanitize_paths_drops_missing_tabs_and_falls_back_per_pane() {
+        let mut ws = Workspace::new(path(r"C:\Gone1"));
+        ws.open_tab(path(r"C:\Keep1"));
+        ws.pin_tab(1, true);
+        ws.open_tab(path(r"C:\Gone2"));
+        ws.activate_tab(1);
+        ws.toggle_split();
+        ws.pane_mut(1).unwrap().set_active_path(&path(r"C:\RightGone"));
+
+        let fallback = path(r"C:\Home");
+        let changed = ws.sanitize_paths(&fallback, |p| p == Path::new(r"C:\Keep1"));
+        assert!(changed);
+        assert_eq!(ws.pane(0).unwrap().tabs.len(), 1);
+        assert_eq!(ws.pane(0).unwrap().active_path(), Path::new(r"C:\Keep1"));
+        assert!(ws.pane(0).unwrap().active_tab().pinned);
+        assert_eq!(ws.pane(1).unwrap().tabs.len(), 1);
+        assert_eq!(ws.pane(1).unwrap().active_path(), fallback.as_path());
+        assert_ne!(ws.pane(0).unwrap().active_tab().id, ws.pane(1).unwrap().active_tab().id);
+    }
+
+    #[test]
+    fn activate_or_open_tab_reuses_case_insensitive_match_or_appends() {
+        let mut ws = Workspace::new(path(r"C:\Projects\Smooth"));
+        ws.open_tab(path(r"C:\Projects\Design"));
+        ws.activate_tab(0);
+
+        let reused = ws.activate_or_open_tab(path(r"c:\projects\design\"));
+        assert_eq!(ws.active_pane().tabs.len(), 2);
+        assert_eq!(ws.active_pane().active, 1);
+        assert_eq!(ws.active_tab().id, reused);
+
+        let opened = ws.activate_or_open_tab(path(r"C:\Projects\NewFolder"));
+        assert_eq!(ws.active_pane().tabs.len(), 3);
+        assert_eq!(ws.active_pane().active, 2);
+        assert_eq!(ws.active_tab().id, opened);
+        assert_eq!(ws.active_path(), Path::new(r"C:\Projects\NewFolder"));
     }
 }

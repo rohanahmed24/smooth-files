@@ -535,4 +535,13 @@ mod tests {
         assert_eq!(s.nodes.iter().filter(|n| n.kind == Kind::Row && n.selected).count(), 2);
         assert_eq!(s.nodes.iter().filter(|n| n.kind == Kind::Row && n.focused).count(), 1);
     }
+
+    #[test]
+    fn snapshot_remains_valid_with_sidebar_bookmarks_preview() {
+        let mut view = FilesView::fixture();
+        view.preview_workspace(crate::files_view::WorkspacePreview::Bookmarks, 1000.0, 680.0);
+        let s = build_snapshot(&view, 1000.0, 680.0);
+        assert!(s.nodes.iter().any(|n| n.kind == Kind::Row && n.name == "README.md" && n.selected));
+        assert!(s.nodes.iter().all(|n| n.r.x >= 0.0 && n.r.y >= 0.0 && n.r.w > 0.0 && n.r.h > 0.0));
+    }
 }

@@ -137,10 +137,13 @@ fn cursor_outside_client(hwnd: HWND) -> bool {
     pt.x < rc.left || pt.y < rc.top || pt.x >= rc.right || pt.y >= rc.bottom
 }
 
-pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
+pub fn run_mode(explicit_folder: Option<PathBuf>, fallback_home: PathBuf, background: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let bookmarks = crate::storage::load_bookmarks();
+    let (workspace, session_modified) = crate::storage::resolve_startup_workspace(explicit_folder, &fallback_home);
+    let initial_folder = workspace.pane(0).map(|p| p.active_path().to_path_buf()).unwrap_or_else(|| workspace.active_path().to_path_buf());
     let ole = dnd::ole_initialize().ok();
     let host_hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Smooth Files host"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)? };
     let (tx, rx) = channel();
@@ -186,7 +189,7 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         let hook = crate::background::install_hook(daemon)?;
         host.daemon_hwnd = daemon.0 as isize;
         host.daemon_hook = Some(hook);
-        if let Err(e) = host.open_hidden(folder) {
+        if let Err(e) = host.open_hidden(initial_folder, workspace, bookmarks, session_modified) {
             crate::background::uninstall_hook(hook);
             let _ = unsafe { DestroyWindow(daemon) };
             let _ = unsafe { DestroyWindow(host_hwnd) };
@@ -195,9 +198,10 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
             return Err(e);
         }
     } else {
-        host.open(folder)?;
+        host.open(initial_folder, workspace, bookmarks, session_modified)?;
     }
     host.pump(rx)?;
+    host.persist_session_now();
     let _ = host.drop_registration.take();
     if let Some(mut w) = host.files.take() {
         w.close();
@@ -216,8 +220,9 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
 }
 
 impl Host {
-    fn open(&mut self, folder: PathBuf) -> Result<()> {
-        let w = crate::files_window::open(folder, None, self.gfx.clone(), &self.st, self.link.clone())?;
+    fn open(&mut self, folder: PathBuf, workspace: smooth_core::workspace::Workspace, bookmarks: smooth_core::bookmarks::BookmarkList, session_modified: bool) -> Result<()> {
+        let mut w = crate::files_window::open(folder, None, self.gfx.clone(), &self.st, self.link.clone())?;
+        self.apply_restored_state(&mut w, workspace, bookmarks, session_modified);
         self.files = Some(w);
         self.history = HistoryStore::new();
         self.history_window = 0;
@@ -226,14 +231,46 @@ impl Host {
         Ok(())
     }
 
-    fn open_hidden(&mut self, folder: PathBuf) -> Result<()> {
-        let w = crate::files_window::open_hidden(folder, self.gfx.clone(), &self.st, self.link.clone())?;
+    fn open_hidden(&mut self, folder: PathBuf, workspace: smooth_core::workspace::Workspace, bookmarks: smooth_core::bookmarks::BookmarkList, session_modified: bool) -> Result<()> {
+        let mut w = crate::files_window::open_hidden(folder, self.gfx.clone(), &self.st, self.link.clone())?;
+        self.apply_restored_state(&mut w, workspace, bookmarks, session_modified);
         self.files = Some(w);
         self.history = HistoryStore::new();
         self.history_window = 0;
         self.history_pending = None;
         self.register_drop_target();
         Ok(())
+    }
+
+    fn apply_restored_state(&self, w: &mut FilesWindow, workspace: smooth_core::workspace::Workspace, bookmarks: smooth_core::bookmarks::BookmarkList, session_modified: bool) {
+        w.view_mut().restore_session(workspace, bookmarks);
+        if w.view().is_split() {
+            let split = w.view().split_path().to_path_buf();
+            w.refresh_after_history(Some(&[split]));
+        }
+        let _ = w.repaint(&self.st);
+        if session_modified {
+            let _ = crate::storage::save_session(w.view().workspace());
+        }
+    }
+
+    fn persist_dirty(&mut self) {
+        let Some(w) = self.files.as_mut() else { return };
+        if w.view_mut().take_bookmarks_dirty() {
+            let _ = crate::storage::save_bookmarks(w.view().bookmarks());
+        }
+        if w.view_mut().take_session_dirty() {
+            let _ = crate::storage::save_session(w.view().workspace());
+        }
+    }
+
+    fn persist_session_now(&mut self) {
+        let Some(w) = self.files.as_mut() else { return };
+        if w.view_mut().take_bookmarks_dirty() {
+            let _ = crate::storage::save_bookmarks(w.view().bookmarks());
+        }
+        let _ = w.view_mut().take_session_dirty();
+        let _ = crate::storage::save_session(w.view().workspace());
     }
 
     fn register_drop_target(&mut self) {
@@ -433,6 +470,7 @@ impl Host {
             match e {
                 E::BackgroundHotkey => self.background_hotkey(),
                 E::BackgroundQuit => {
+                    self.persist_session_now();
                     self.quitting = true;
                 }
                 _ => {}
@@ -444,6 +482,7 @@ impl Host {
         }
         match e {
             E::Close => {
+                self.persist_session_now();
                 if self.background {
                     if self.transfer_pending.is_some() {
                         self.cancel_pending_conflict();
@@ -812,6 +851,7 @@ impl Host {
             Outcome::Undo => self.history_step(Direction::Undo),
             Outcome::Redo => self.history_step(Direction::Redo),
         }
+        self.persist_dirty();
     }
 
     fn refresh_clipboard_capability(&mut self) {
