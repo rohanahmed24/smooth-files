@@ -990,6 +990,11 @@ pub fn paint_conflict_sheet(p: &mut Painter, sheet: &ConflictSheet, w: f32, h: f
         let (a1, a2) = if pal.dark { (0.30, 0.16) } else { (0.14, 0.07) };
         p.fill(rect(l.modal.x, l.modal.y + 14.0, l.modal.w, l.modal.h), 20.0, Color::BLACK.alpha(a1));
         p.fill(rect(l.modal.x, l.modal.y + 7.0, l.modal.w, l.modal.h), 20.0, Color::BLACK.alpha(a2));
+        if !pal.dark {
+            // Large modal dialogs need a solid light backing to keep content readable over busy
+            // wallpapers; acrylic translucency stays reserved for compact cards and popovers.
+            p.fill(l.modal, 20.0, pal.solid);
+        }
     }
     p.fill(l.modal, 20.0, surface);
     p.stroke(l.modal, 20.0, 1.0, border);
