@@ -1091,3 +1091,6 @@ Archive entry is too large = Archive entry is too large
 Existing item blocks extraction = Existing item blocks extraction
 Extract to {}\ = Extract to {}\
 Compressed = Compressed
+Split = Split
+Details = Details
+Sort = Sort

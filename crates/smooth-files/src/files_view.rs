@@ -18,6 +18,7 @@ use smooth_core::rect;
 use smooth_core::workspace::{CommandMatch, CommandRef, CommandRegistry, Workspace, WorkspaceCommand};
 use smooth_core::Rect;
 use smooth_platform::folder::{Known, ListError, Place, PlaceKind, Row};
+use smooth_platform::stats::DriveSpace;
 use smooth_platform::util::to_local;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -65,25 +66,28 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub const HEADER: f32 = 44.0;
 pub const TOOLBAR: f32 = 40.0;
+pub const COMMAND_BAR_H: f32 = 38.0;
 pub const COLUMN: f32 = 28.0;
-pub const STATUS: f32 = 26.0;
+pub const STATUS: f32 = 28.0;
 pub const ROW_H: f32 = 34.0;
+pub const DRIVE_ROW_H: f32 = 50.0;
 const SEARCH_BAR_H: f32 = 32.0;
 const DEEP_ROW_H: f32 = 44.0;
 const CRUMB_GAP: f32 = 18.0;
-const CRUMB_PILL_X: f32 = 122.0;
+const CRUMB_PILL_X: f32 = 48.0; // shifted right for app icon
 const CRUMB_TEXT_X: f32 = CRUMB_PILL_X + 11.0;
 const SIZE_RIGHT_PAD: f32 = 18.0;
 const CRUMB_ELLIPSIS: &str = "…";
-const TAB_START: f32 = 88.0;
-const TAB_H: f32 = 32.0;
-const TAB_GAP: f32 = 4.0;
-const TAB_MIN_W: f32 = 84.0;
-const TAB_MAX_W: f32 = 140.0;
-const TAB_PLUS_W: f32 = 30.0;
+const TAB_START: f32 = 48.0; // app icon + tabs start here
+const TAB_H: f32 = 36.0; // taller tabs
+const TAB_MIN_W: f32 = 88.0;
+const TAB_MAX_W: f32 = 160.0;
+const TAB_PLUS_W: f32 = 36.0;
 const CAPTION_W: f32 = 138.0;
 /// Pointer space reserved as a client tab strip before the caption buttons.
 const TAB_ZONE_CAPTION_GAP: f32 = 16.0;
+const APP_ICON_SIZE: f32 = 16.0;
+const APP_ICON_X: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspacePreview {
@@ -100,6 +104,23 @@ pub enum WorkspacePreview {
     ConflictSheet,
     DndDropHighlight,
     Archive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ViewMode {
+    Details,
+    Grid,
+}
+
+impl ViewMode {
+    #[allow(dead_code)]
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Details => Self::Grid,
+            Self::Grid => Self::Details,
+        }
+    }
 }
 
 /// One drop target in logical client coordinates. Zones are ordered by priority.
@@ -245,6 +266,7 @@ struct SidebarRow {
     entry: SidebarEntry,
     y: f32,
     row: Rect,
+    is_drive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -418,6 +440,8 @@ pub struct FilesView {
     swallow_char: bool,
     toast: Option<Toast>,
     drop_highlight: Option<PathBuf>,
+    view_mode: ViewMode,
+    drive_space: HashMap<char, DriveSpace>,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -498,6 +522,8 @@ impl FilesView {
             swallow_char: false,
             toast: None,
             drop_highlight: None,
+            view_mode: ViewMode::Details,
+            drive_space: HashMap::new(),
         }
     }
 
@@ -889,8 +915,8 @@ impl FilesView {
             }
         }
         let sidebar = Self::sidebar_width(w);
-        let top = HEADER + TOOLBAR;
-        let rows_y = top + COLUMN;
+        let top = HEADER + TOOLBAR + COMMAND_BAR_H;
+        let rows_y = self.rows_top();
         if self.workspace.is_split() {
             let area_x = sidebar;
             let area_w = w - sidebar;
@@ -1512,7 +1538,7 @@ impl FilesView {
 
     fn archive_bar_buttons(&self, w: f32) -> (Rect, Rect) {
         let x = Self::sidebar_width(w) + 14.0;
-        let y = HEADER + TOOLBAR + 5.0;
+        let y = self.archive_top() + 5.0;
         (rect(x, y, 164.0, 30.0), rect(x + 176.0, y, 228.0, 30.0))
     }
 
@@ -1561,8 +1587,16 @@ impl FilesView {
         }
     }
 
+    fn bars_top(&self) -> f32 {
+        HEADER + TOOLBAR + COMMAND_BAR_H
+    }
+
+    fn archive_top(&self) -> f32 {
+        self.bars_top() + self.search_bar_height()
+    }
+
     fn columns_top(&self) -> f32 {
-        HEADER + TOOLBAR + self.search_bar_height() + if self.archive.is_some() { ARCHIVE_BAR_H } else { 0.0 }
+        self.bars_top() + self.search_bar_height() + if self.archive.is_some() { ARCHIVE_BAR_H } else { 0.0 }
     }
 
     fn rows_top(&self) -> f32 {
@@ -1604,7 +1638,7 @@ impl FilesView {
 
     fn search_scope_rects(&self, w: f32) -> (Rect, Rect) {
         let sidebar = Self::sidebar_width(w);
-        let y = HEADER + TOOLBAR + 4.0;
+        let y = self.bars_top() + 4.0;
         let seg_w = if w < 760.0 { 92.0 } else { 104.0 };
         let first = rect(sidebar + 12.0, y, seg_w, 24.0);
         let second = rect(first.x + first.w + 2.0, y, seg_w, 24.0);
@@ -1789,11 +1823,11 @@ impl FilesView {
 
     fn error_button(w: f32) -> Rect {
         let sidebar = Self::sidebar_width(w);
-        rect(sidebar + 24.0, HEADER + TOOLBAR + COLUMN + 88.0, 238.0, 34.0)
+        rect(sidebar + 24.0, HEADER + TOOLBAR + COMMAND_BAR_H + COLUMN + 88.0, 238.0, 34.0)
     }
 
     fn rows_for(h: f32) -> usize {
-        (((h - STATUS - (HEADER + TOOLBAR + COLUMN)).max(0.0)) / ROW_H).floor().max(0.0) as usize
+        (((h - STATUS - (HEADER + TOOLBAR + COMMAND_BAR_H + COLUMN)).max(0.0)) / ROW_H).floor().max(0.0) as usize
     }
 
     fn settings_button_rect(w: f32) -> Rect {
@@ -1891,7 +1925,7 @@ impl FilesView {
             if y >= bottom {
                 break;
             }
-            rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
+            rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0), is_drive: false });
             y += ROW_H;
         }
 
@@ -1908,7 +1942,7 @@ impl FilesView {
                 if y >= bottom {
                     break;
                 }
-                rows.push(SidebarRow { entry: SidebarEntry::Bookmark(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
+                rows.push(SidebarRow { entry: SidebarEntry::Bookmark(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0), is_drive: false });
                 y += ROW_H;
             }
         }
@@ -1923,8 +1957,8 @@ impl FilesView {
                 if y >= bottom {
                     break;
                 }
-                rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), ROW_H - 4.0) });
-                y += ROW_H;
+                rows.push(SidebarRow { entry: SidebarEntry::Place(index), y, row: rect(8.0, y, (sidebar - 16.0).max(0.0), DRIVE_ROW_H - 4.0), is_drive: true });
+                y += DRIVE_ROW_H;
             }
         }
 
@@ -2077,7 +2111,7 @@ impl FilesView {
             return Outcome::Changed;
         }
         // Search context bar (scope toggle: This folder / Subfolders).
-        if self.search_bar_visible() && !right && x >= sidebar && y >= HEADER + TOOLBAR && y < self.columns_top() {
+        if self.search_bar_visible() && !right && x >= sidebar && y >= self.bars_top() && y < self.bars_top() + SEARCH_BAR_H {
             let (this_btn, sub_btn) = self.search_scope_rects(w);
             if this_btn.contains(x, y) {
                 if self.search_scope != SearchScope::ThisFolder {
@@ -2127,7 +2161,8 @@ impl FilesView {
         if x < sidebar && y >= HEADER + TOOLBAR && y < h - STATUS {
             let layout = self.sidebar_layout(w, h);
             for item in layout.rows {
-                if y >= item.y && y < item.y + ROW_H {
+                let row_h = if item.is_drive { DRIVE_ROW_H } else { ROW_H };
+                if y >= item.y && y < item.y + row_h {
                     match item.entry {
                         SidebarEntry::Place(index) => {
                             if right {
@@ -2259,7 +2294,7 @@ impl FilesView {
         }
         let sidebar = Self::sidebar_width(w);
         let rows_y = self.rows_top();
-        if self.archive.is_some() && rect(sidebar, HEADER + TOOLBAR, (w - sidebar).max(0.0), ARCHIVE_BAR_H).contains(x, y) {
+        if self.archive.is_some() && rect(sidebar, self.archive_top(), (w - sidebar).max(0.0), ARCHIVE_BAR_H).contains(x, y) {
             if right {
                 return Outcome::Changed;
             }
@@ -2662,7 +2697,7 @@ impl FilesView {
                     let rows = Self::rows_for(vh);
                     let range = self.view_range(rows);
                     if pos >= range.start && pos < range.end {
-                        let rows_y = HEADER + TOOLBAR + COLUMN;
+                        let rows_y = self.rows_top();
                         let ax = Self::sidebar_width(vw) + 40.0;
                         let ay = rows_y + (pos - range.start) as f32 * ROW_H + ROW_H;
                         self.open_menu_at(MenuKind::Item, ax, ay, vw, vh);
@@ -2899,6 +2934,7 @@ impl FilesView {
         if count == 0 {
             return TAB_MIN_W;
         }
+        // Account for app icon (48px from left) and + button
         let available = (w - TAB_START - CAPTION_W - TAB_ZONE_CAPTION_GAP - TAB_PLUS_W - 6.0).max(0.0);
         (available / count as f32).clamp(TAB_MIN_W, TAB_MAX_W)
     }
@@ -2910,8 +2946,9 @@ impl FilesView {
         tabs.iter()
             .enumerate()
             .map(|(index, _)| {
-                let x = TAB_START + index as f32 * (width + TAB_GAP);
-                TabBox { index, rect: rect(x, y, width, TAB_H), close: rect(x + width - 26.0, y + 7.0, 18.0, 18.0) }
+                // Connected tabs: no gap between tabs
+                let x = TAB_START + index as f32 * width;
+                TabBox { index, rect: rect(x, y, width, TAB_H), close: rect(x + width - 28.0, y + 9.0, 18.0, 18.0) }
             })
             .collect()
     }
@@ -2920,8 +2957,8 @@ impl FilesView {
         let count = self.workspace.active_pane().tabs.len();
         let width = self.tab_width(w);
         let zone_end = (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START);
-        let x = (TAB_START + count as f32 * (width + TAB_GAP)).min((zone_end - 28.0).max(TAB_START));
-        rect(x, (HEADER - 28.0) / 2.0, 28.0, 28.0)
+        let x = (TAB_START + count as f32 * width).min((zone_end - TAB_PLUS_W).max(TAB_START));
+        rect(x, (HEADER - TAB_H) / 2.0, TAB_PLUS_W, TAB_H)
     }
 
     fn press_tab_strip(&mut self, x: f32, y: f32, w: f32) -> Outcome {
@@ -3068,6 +3105,28 @@ impl FilesView {
             status.push_str(&format!(" · {}", tr("Loading…")));
         }
         status
+    }
+
+    /// Returns the free space string for the active drive (if on a fixed local drive).
+    fn active_drive_free_space(&self) -> String {
+        let folder = self.browser.folder();
+        if let Some(drive_letter) = folder.to_string_lossy().chars().next() {
+            if drive_letter.is_ascii_alphabetic() {
+                if let Some(ds) = self.drive_space.get(&drive_letter.to_ascii_uppercase()) {
+                    let free = ds.available;
+                    if free >= 1_099_511_627_776 {
+                        return format!("{:.1} TB free", free as f64 / 1_099_511_627_776.0);
+                    } else if free >= 1_073_741_824 {
+                        return format!("{:.1} GB free", free as f64 / 1_073_741_824.0);
+                    } else if free >= 1_048_576 {
+                        return format!("{:.1} MB free", free as f64 / 1_048_576.0);
+                    } else {
+                        return format!("{} KB free", free / 1024);
+                    }
+                }
+            }
+        }
+        String::new()
     }
 
     fn start_location(&mut self) -> Outcome {
@@ -3766,7 +3825,6 @@ impl FilesView {
 
     pub fn paint(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette) {
         self.viewport.set((w, h));
-        let sidebar = Self::sidebar_width(w);
         let filter = Self::filter_rect(w);
         let skin = Skin::new(pal, self.high_contrast);
         let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
@@ -3778,7 +3836,7 @@ impl FilesView {
         }
 
         // Header and custom caption controls.
-        p.fill(rect(0.0, 0.0, w, HEADER.min(h)), 0.0, skin.chrome);
+        p.fill(rect(0.0, 0.0, w, HEADER.min(h)), 0.0, skin.layer0);
         p.fill(rect(0.0, HEADER.min(h) - 1.0, w, 1.0), 0.0, skin.line);
         text!(tr("Files"), rect(16.0, 0.0, 68.0, HEADER.min(h)), 13.5, 600, pal.text, Align::Left);
         self.paint_tab_strip(p, w, h, pal, &skin);
@@ -3797,7 +3855,7 @@ impl FilesView {
 
         // Toolbar: navigation, breadcrumb address bar and search.
         let ty = HEADER;
-        p.fill(rect(0.0, ty, w, TOOLBAR.min((h - ty).max(0.0))), 0.0, skin.chrome);
+        p.fill(rect(0.0, ty, w, TOOLBAR.min((h - ty).max(0.0))), 0.0, skin.layer0);
         p.fill(rect(0.0, ty + TOOLBAR.min((h - ty).max(0.0)) - 1.0, w, 1.0), 0.0, skin.line);
         for (i, glyph) in ["←", "→", "↑"].iter().enumerate() {
             let x = 14.0 + i as f32 * 34.0;
@@ -3820,7 +3878,7 @@ impl FilesView {
         let location_pill = rect(CRUMB_PILL_X, ty + 5.0, (crumb_end - CRUMB_PILL_X).max(0.0), 30.0);
         if self.location_focus {
             if location_pill.w > 4.0 {
-                p.fill(location_pill, 8.0, skin.recessed);
+                p.fill(location_pill, 8.0, skin.layer2);
                 p.stroke(location_pill, 8.0, 1.5, pal.accent);
             }
             p.clip(rect(CRUMB_PILL_X, ty, (crumb_end - CRUMB_PILL_X).max(0.0), TOOLBAR));
@@ -3831,7 +3889,7 @@ impl FilesView {
             let crumb_end = (filter.x - 10.0).max(CRUMB_TEXT_X);
             let pill = rect(CRUMB_PILL_X, ty + 5.0, (crumb_end - CRUMB_PILL_X).max(0.0), 30.0);
             if pill.w > 4.0 {
-                p.fill(pill, 8.0, skin.recessed);
+                p.fill(pill, 8.0, skin.layer2);
                 p.stroke(pill, 8.0, 1.0, skin.border);
             }
             let widths: Vec<f32> = crumbs
@@ -3859,7 +3917,7 @@ impl FilesView {
             p.unclip();
         }
 
-        p.fill(filter, 8.0, skin.recessed);
+        p.fill(filter, 8.0, skin.layer2);
         p.stroke(filter, 8.0, if self.filter_focus { 1.5 } else { 1.0 }, if self.filter_focus { pal.accent } else { skin.border });
         let mut search = filter.inset(10.0, 0.0);
         p.icon(g::SEARCH, search.cut_left(16.0), 14.0, pal.dim);
@@ -3889,9 +3947,13 @@ impl FilesView {
         };
         p.icon(g::SETTINGS, gear, 14.5, gear_color);
 
+        // Calm contextual command bar (38dp) inside Layer1
+        self.paint_command_bar(p, w, h, pal, &skin);
+
         // Sidebar with Quick Access, optional Bookmarks section, and Drives separated by hairlines.
+        let sidebar = Self::sidebar_width(w);
         let side = rect(0.0, HEADER + TOOLBAR, sidebar, (h - HEADER - TOOLBAR - STATUS).max(0.0));
-        p.fill(side, 0.0, skin.sidebar);
+        p.fill(side, 0.0, skin.layer0);
         let side_layout = self.sidebar_layout(w, h);
         p.clip(side);
         for divider_y in &side_layout.dividers {
@@ -3905,18 +3967,21 @@ impl FilesView {
         for item in &side_layout.rows {
             let y = item.y;
             let row = item.row;
+            let is_drive_row = item.is_drive;
             match item.entry {
                 SidebarEntry::Place(index) => {
                     let Some(place) = self.places.get(index) else { continue };
                     let selected = same_path(&place.path, self.browser.folder());
                     if selected {
                         p.fill(row, 8.0, if self.high_contrast { pal.well } else { skin.selected });
-                        p.fill(rect(8.0, y + 5.0, 3.0, ROW_H - 14.0), 1.5, pal.accent);
+                        p.fill(rect(8.0, y + 5.0, 3.0, if is_drive_row { DRIVE_ROW_H } else { ROW_H } - 14.0), 1.5, pal.accent);
                     } else if hovered(row) {
                         p.fill(row, 8.0, if self.high_contrast { pal.raised } else { skin.hover });
                     }
                     let icon_color = if selected { pal.text } else { pal.dim };
-                    p.icon(place_glyph(&place.kind), rect(16.0, y, 22.0, ROW_H - 4.0), 14.0, icon_color);
+                    let icon_size = if is_drive_row { 20.0 } else { 14.0 };
+                    let row_h = if is_drive_row { DRIVE_ROW_H } else { ROW_H };
+                    p.icon(place_glyph(&place.kind), rect(16.0, y, 22.0, row_h - 4.0), icon_size, icon_color);
                     let label: String = match place.kind {
                         PlaceKind::Known(Known::Home) => tr("Home").into(),
                         PlaceKind::Known(Known::Desktop) => tr("Desktop").into(),
@@ -3928,7 +3993,58 @@ impl FilesView {
                     let weight = if selected { 600 } else { 400 };
                     let label_w = (sidebar - 60.0).max(0.0);
                     let shown = fit_text(p, &label, 12.5, weight, label_w);
-                    text!(&shown, rect(44.0, y, label_w, ROW_H - 4.0), 12.5, weight, if selected { pal.text } else { pal.dim }, Align::Left);
+                    text!(&shown, rect(44.0, y, label_w, row_h - 4.0), 12.5, weight, if selected { pal.text } else { pal.dim }, Align::Left);
+
+                    // Drive storage bar and free space
+                    if is_drive_row {
+                        if let Some(place) = self.places.get(index) {
+                            if let PlaceKind::Drive(letter) = place.kind {
+                                // Get drive space from off-thread data (drive_space field uses char key)
+                                let (used_percent, free_space_str) = self
+                                    .drive_space
+                                    .get(&letter)
+                                    .map(|ds| {
+                                        let used = ds.used_percent();
+                                        let free = ds.available;
+                                        let free_str = if free >= 1_099_511_627_776 {
+                                            format!("{:.1} TB free", free as f64 / 1_099_511_627_776.0)
+                                        } else if free >= 1_073_741_824 {
+                                            format!("{:.1} GB free", free as f64 / 1_073_741_824.0)
+                                        } else if free >= 1_048_576 {
+                                            format!("{:.1} MB free", free as f64 / 1_048_576.0)
+                                        } else {
+                                            format!("{} KB free", free / 1024)
+                                        };
+                                        (used as f32, free_str)
+                                    })
+                                    .unwrap_or((0.0, String::new()));
+
+                                // Storage bar track (3px height, zero-CLS slot at bottom of row)
+                                let bar_y = y + row_h - 7.0;
+                                let track = rect(16.0, bar_y, (sidebar - 32.0).max(0.0), 3.0);
+                                p.fill(track, 1.5, skin.layer2);
+
+                                // Storage bar fill with color based on usage
+                                let fill_w = (track.w * (used_percent / 100.0)).max(0.0);
+                                let bar_color = if used_percent >= 95.0 {
+                                    skin.accent_red
+                                } else if used_percent >= 85.0 {
+                                    skin.accent_amber
+                                } else {
+                                    pal.accent
+                                };
+                                if fill_w > 0.0 {
+                                    p.fill(rect(track.x, track.y, fill_w, track.h), 1.5, bar_color);
+                                }
+
+                                // Free space label (tabular, right-aligned)
+                                if !free_space_str.is_empty() {
+                                    let free_x = sidebar - 12.0 - p.measure(&free_space_str, 10.5, 400);
+                                    text!(&free_space_str, rect(free_x, y + 2.0, sidebar - free_x - 12.0, row_h - 4.0), 10.5, 400, pal.dim, Align::Right);
+                                }
+                            }
+                        }
+                    }
                 }
                 SidebarEntry::Bookmark(index) => {
                     let Some(bm) = self.bookmarks.items().get(index) else { continue };
@@ -3963,12 +4079,12 @@ impl FilesView {
         p.fill(rect(sidebar, HEADER + TOOLBAR, 1.0, h - HEADER - TOOLBAR), 0.0, skin.line);
 
         if let Some(a) = self.archive.as_ref() {
-            let by = HEADER + TOOLBAR;
-            p.fill(rect(sidebar + 1.0, by, (w - sidebar - 1.0).max(0.0), ARCHIVE_BAR_H), 0.0, skin.chrome);
+            let by = self.archive_top();
+            p.fill(rect(sidebar + 1.0, by, (w - sidebar - 1.0).max(0.0), ARCHIVE_BAR_H), 0.0, skin.layer0);
             p.fill(rect(sidebar + 1.0, by + ARCHIVE_BAR_H - 1.0, (w - sidebar - 1.0).max(0.0), 1.0), 0.0, skin.line);
             let (here, folder) = self.archive_bar_buttons(w);
             for (r, label) in [(here, tr("Extract here")), (folder, tr("Extract to folder..."))] {
-                p.fill(r, 7.0, if hovered(r) { skin.hover } else { skin.recessed });
+                p.fill(r, 7.0, if hovered(r) { skin.hover } else { skin.layer2 });
                 p.stroke(r, 7.0, 1.0, skin.border);
                 text!(label, r, 12.0, 500, pal.text, Align::Center);
             }
@@ -3982,12 +4098,12 @@ impl FilesView {
 
         // Optional calm search scope bar (visible when searching or Subfolders scope is active).
         if self.search_bar_visible() {
-            let sby = HEADER + TOOLBAR;
-            p.fill(rect(sidebar + 1.0, sby, (w - sidebar - 1.0).max(0.0), SEARCH_BAR_H), 0.0, skin.chrome);
+            let sby = self.bars_top();
+            p.fill(rect(sidebar + 1.0, sby, (w - sidebar - 1.0).max(0.0), SEARCH_BAR_H), 0.0, skin.layer0);
             p.fill(rect(sidebar + 1.0, sby + SEARCH_BAR_H - 1.0, (w - sidebar - 1.0).max(0.0), 1.0), 0.0, skin.line);
             let (this_btn, sub_btn) = self.search_scope_rects(w);
             let track = rect(this_btn.x - 2.0, this_btn.y - 2.0, (sub_btn.x + sub_btn.w - this_btn.x) + 4.0, this_btn.h + 4.0);
-            p.fill(track, 7.0, skin.recessed);
+            p.fill(track, 7.0, skin.layer2);
             p.stroke(track, 7.0, 1.0, skin.border);
             for (scope, seg, label_key) in [(SearchScope::ThisFolder, this_btn, "This folder"), (SearchScope::Subfolders, sub_btn, "Subfolders")] {
                 let active = self.search_scope == scope;
@@ -4043,7 +4159,7 @@ impl FilesView {
         // Column headers.
         let columns = Columns::new(w, sidebar);
         let cy = self.columns_top();
-        p.fill(rect(sidebar, cy, w - sidebar, COLUMN), 0.0, skin.column);
+        p.fill(rect(sidebar, cy, w - sidebar, COLUMN), 0.0, skin.layer1);
         let sort = self.browser.sort();
         let deep_mode = self.is_deep_results_view();
         let arrow = |key: SortKey| {
@@ -4074,7 +4190,7 @@ impl FilesView {
         // Details area.
         let rows_y = cy + COLUMN;
         let area = rect(sidebar, rows_y, w - sidebar, (h - STATUS - rows_y).max(0.0));
-        p.fill(area, 0.0, skin.canvas);
+        p.fill(area, 0.0, skin.layer1);
         if self.drop_highlight.as_deref() == Some(self.browser.folder()) {
             p.stroke(rect(area.x + 2.0, area.y + 2.0, (area.w - 4.0).max(0.0), (area.h - 4.0).max(0.0)), 5.0, 1.5, pal.accent);
         }
@@ -4154,7 +4270,7 @@ impl FilesView {
             if let Some(error) = &self.error {
                 text!(error, rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 500, pal.text, Align::Left);
                 let button = rect(sidebar + 24.0, rows_y + 88.0, 238.0, 34.0);
-                p.fill(button, 8.0, skin.recessed);
+                p.fill(button, 8.0, skin.layer2);
                 p.stroke(button, 8.0, 1.0, skin.border);
                 text!(tr("Open in Windows Explorer"), button, 12.5, 500, pal.text, Align::Center);
             } else if self.loading && entries.is_empty() {
@@ -4211,7 +4327,7 @@ impl FilesView {
                     p.icon(entry_glyph(entry), rect(sidebar + 18.0, y, 18.0, ROW_H), 14.0, faded(icon_color));
                     if let Some(edit) = self.editor.as_ref().filter(|e| e.path == entry.path) {
                         let field = rect(columns.name_x - 4.0, y + 3.0, (columns.name_w + 8.0).max(90.0), ROW_H - 6.0);
-                        p.fill(field, 5.0, skin.recessed);
+                        p.fill(field, 5.0, skin.layer2);
                         p.stroke(field, 5.0, 1.5, pal.accent);
                         let a = edit.start.min(edit.end).min(edit.text.len());
                         let b = edit.start.max(edit.end).min(edit.text.len());
@@ -4281,10 +4397,125 @@ impl FilesView {
 
         // Full-width unified status surface with a hairline top border.
         let sy = (h - STATUS).max(0.0);
-        p.fill(rect(0.0, sy, w, STATUS.min(h)), 0.0, skin.status);
+        // Status bar background: Layer1 elevated surface with hairline top border
+        p.fill(rect(0.0, sy, w, STATUS.min(h)), 0.0, skin.layer1);
         p.fill(rect(0.0, sy, w, 1.0), 0.0, skin.line);
-        let status = self.status_text();
-        text!(&status, rect(sidebar + 14.0, sy, (w - sidebar - 28.0).max(0.0), STATUS), 11.5, 400, pal.dim, Align::Left);
+
+        let sidebar = Self::sidebar_width(w);
+        let content_left = sidebar + 12.0;
+        let content_right = w - 12.0;
+
+        // Left side: item count, selection count/size, active drive free space
+        let status_text = self.status_text();
+        // Add active drive free space if available
+        let active_drive_free = self.active_drive_free_space();
+        let left_text = if !active_drive_free.is_empty() { format!("{} · {}", status_text, active_drive_free) } else { status_text };
+        let left_w = (content_right - content_left).min(p.measure(&left_text, 11.5, 400) + 4.0);
+        text!(&left_text, rect(content_left, sy, left_w, STATUS), 11.5, 400, pal.dim, Align::Left);
+
+        // Right side: View Mode switcher (Details/Grid), Split toggle, Quick-Look toggle
+        let seg_h = STATUS - 8.0;
+        let seg_y = sy + 4.0;
+        let seg_gap = 8.0;
+        let mut seg_x = content_right;
+
+        // Quick-Look toggle
+        {
+            let label = tr("Quick Look");
+            let label_w = p.measure(label, 11.5, 400);
+            let seg_w = label_w + 24.0;
+            seg_x -= seg_w;
+            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let has_ql = self.quicklook.is_some();
+            let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
+            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            if hot {
+                p.fill(seg_rect, 6.0, skin.hover);
+            }
+            if has_ql {
+                p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
+            }
+            let icon_color = if has_ql { pal.accent } else { pal.dim };
+            p.icon('👁', rect(seg_x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            text!(&label, rect(seg_x + 28.0, seg_y, label_w, seg_h), 11.5, 400, icon_color, Align::Left);
+            seg_x -= seg_gap;
+        }
+
+        // Split View toggle
+        {
+            let label = tr("Split");
+            let label_w = p.measure(label, 11.5, 400);
+            let seg_w = label_w + 24.0;
+            seg_x -= seg_w;
+            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let is_split = self.workspace.is_split();
+            let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
+            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            if hot {
+                p.fill(seg_rect, 6.0, skin.hover);
+            }
+            if is_split {
+                p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
+            }
+            let icon_color = if is_split { pal.accent } else { pal.dim };
+            p.icon('⧉', rect(seg_x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            text!(&label, rect(seg_x + 28.0, seg_y, label_w, seg_h), 11.5, 400, icon_color, Align::Left);
+            seg_x -= seg_gap;
+        }
+
+        // View Mode switcher (Details/Grid)
+        {
+            let details_label = tr("Details");
+            let grid_label = tr("Grid");
+            let details_w = p.measure(details_label, 11.5, 400);
+            let grid_w = p.measure(grid_label, 11.5, 400);
+            let seg_w = details_w + grid_w + 32.0; // padding for both
+            seg_x -= seg_w;
+            let seg_rect = rect(seg_x, seg_y, seg_w, seg_h);
+            let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
+            let hot = mx >= seg_rect.x && mx < seg_rect.x + seg_rect.w && my >= seg_rect.y && my < seg_rect.y + seg_rect.h;
+            if hot {
+                p.fill(seg_rect, 6.0, skin.hover);
+            }
+            // Background for segmented control
+            p.fill(seg_rect, 6.0, skin.layer2);
+
+            // Details segment
+            let details_x = seg_x + 8.0;
+            let details_rect = rect(details_x, seg_y, details_w + 16.0, seg_h);
+            let is_details = matches!(self.view_mode, ViewMode::Details);
+            if is_details {
+                p.fill(details_rect, 6.0, pal.accent.alpha(0.2));
+            }
+            let details_color = if is_details {
+                pal.accent
+            } else {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            };
+            text!(&details_label, details_rect, 11.5, is_details as u16 * 200 + 400, details_color, Align::Center);
+
+            // Grid segment
+            let grid_x = details_x + details_w + 16.0 + 8.0;
+            let grid_rect = rect(grid_x, seg_y, grid_w + 16.0, seg_h);
+            let is_grid = matches!(self.view_mode, ViewMode::Grid);
+            if is_grid {
+                p.fill(grid_rect, 6.0, pal.accent.alpha(0.2));
+            }
+            let grid_color = if is_grid {
+                pal.accent
+            } else {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            };
+            text!(&grid_label, grid_rect, 11.5, is_grid as u16 * 200 + 400, grid_color, Align::Center);
+        }
 
         // Fluent context menu: floating card, hairline border, hover pill, shortcut hints and dividers.
         if let Some(menu) = &self.menu {
@@ -4381,10 +4612,10 @@ impl FilesView {
             text!(&message, rect(m.x + 20.0, m.y + 50.0, m.w - 40.0, 42.0), 12.0, 400, pal.dim, Align::Left);
             text!("This cannot be undone.", rect(m.x + 20.0, m.y + 76.0, m.w - 40.0, 24.0), 11.5, 400, pal.dim, Align::Left);
             let (cancel, delete) = confirm_buttons(w, h);
-            p.fill(cancel, 7.0, if !confirm.delete_focus { pal.accent } else { skin.recessed });
+            p.fill(cancel, 7.0, if !confirm.delete_focus { pal.accent } else { skin.layer2 });
             p.stroke(cancel, 7.0, if !confirm.delete_focus { 1.5 } else { 1.0 }, if !confirm.delete_focus { pal.accent } else { pal.line });
             text!(tr("Cancel"), cancel, 12.5, 500, if !confirm.delete_focus && self.high_contrast { pal.on_accent } else { pal.text }, Align::Center);
-            p.fill(delete, 7.0, if confirm.delete_focus { pal.bad } else { skin.recessed });
+            p.fill(delete, 7.0, if confirm.delete_focus { pal.bad } else { skin.layer2 });
             p.stroke(delete, 7.0, if confirm.delete_focus { 1.5 } else { 1.0 }, if confirm.delete_focus { pal.bad } else { pal.line });
             text!("Delete permanently", delete, 12.5, 500, if confirm.delete_focus { pal.on_accent } else { pal.text }, Align::Center);
         }
@@ -4418,52 +4649,404 @@ impl FilesView {
         }
     }
 
+    /// Calm contextual command bar (38dp) inside Layer1 elevated canvas.
+    /// Shows: + New (New Folder), Cut, Copy, Paste, Rename, Delete, Sort, Split toggle, Quick-Look toggle.
+    /// Selection-dependent commands disabled when nothing selected.
+    /// Collapses secondary labels to icon-only on narrow widths (640px) or long locales.
+    fn paint_command_bar(&self, p: &mut Painter, w: f32, _h: f32, pal: &Palette, skin: &Skin) {
+        let sidebar = Self::sidebar_width(w);
+        let cmd_y = HEADER + TOOLBAR;
+        let cmd_h = COMMAND_BAR_H;
+        let content_left = sidebar + 12.0;
+        let _content_width = (w - content_left - 12.0).max(0.0);
+
+        // Command bar background: Layer1 elevated surface
+        let cmd_bg = rect(0.0, cmd_y, w, cmd_h);
+        p.fill(cmd_bg, 0.0, skin.layer1);
+        p.fill(rect(0.0, cmd_y + cmd_h - 1.0, w, 1.0), 0.0, skin.line);
+
+        let has_selection = !self.browser.selected().is_empty();
+        let narrow = w < 640.0;
+
+        let mut x = content_left;
+        let btn_h = cmd_h - 8.0;
+        let btn_y = cmd_y + 4.0;
+        let icon_size = 16.0;
+        let gap = 4.0;
+
+        // Track hover for each button
+        let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
+        let clipboard_has_files = self.clipboard_has_files;
+
+        // + New (New Folder)
+        {
+            let label = tr("New folder");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            if hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            p.icon(g::FOLDER_FILLED, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 500, align: Align::Left, color: pal.text, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Divider
+        p.fill(rect(x, btn_y + 6.0, 1.0, btn_h - 12.0), 0.0, skin.line);
+        x += 8.0;
+
+        // Cut
+        {
+            let label = tr("Cut");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let enabled = has_selection;
+            if enabled && hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            let label_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            p.icon('✂', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Copy
+        {
+            let label = tr("Copy");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let enabled = has_selection;
+            if enabled && hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            let label_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            p.icon('📋', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Paste
+        {
+            let label = tr("Paste");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let enabled = clipboard_has_files;
+            if enabled && hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            let label_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            p.icon('📄', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Divider
+        p.fill(rect(x, btn_y + 6.0, 1.0, btn_h - 12.0), 0.0, skin.line);
+        x += 8.0;
+
+        // Rename
+        {
+            let label = tr("Rename");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let enabled = has_selection && self.browser.selected().len() == 1;
+            if enabled && hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            let label_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            p.icon('✏', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Delete
+        {
+            let label = tr("Delete");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let enabled = has_selection;
+            if enabled && hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            let label_color = if enabled {
+                if hot {
+                    pal.text
+                } else {
+                    pal.dim
+                }
+            } else {
+                if self.high_contrast {
+                    pal.faint
+                } else {
+                    pal.faint.alpha(0.5)
+                }
+            };
+            p.icon('🗑', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: label_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Divider
+        p.fill(rect(x, btn_y + 6.0, 1.0, btn_h - 12.0), 0.0, skin.line);
+        x += 8.0;
+
+        // Sort
+        {
+            let label = tr("Sort");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            if hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            p.icon('⇅', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: pal.dim, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Divider
+        p.fill(rect(x, btn_y + 6.0, 1.0, btn_h - 12.0), 0.0, skin.line);
+        x += 8.0;
+
+        // Split toggle
+        {
+            let label = tr("Split");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let is_split = self.workspace.is_split();
+            if hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if is_split { pal.accent } else { pal.dim };
+            p.icon('⧉', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: icon_color, wrap: false },
+                );
+            }
+            x += btn_w + gap;
+        }
+
+        // Quick-Look toggle
+        {
+            let label = tr("Quick Look");
+            let btn_w = 36.0 + if !narrow { 8.0 + p.measure(label, 12.0, 400) } else { 0.0 };
+            let btn_rect = rect(x, btn_y, btn_w, btn_h);
+            let hot = mx >= btn_rect.x && mx < btn_rect.x + btn_rect.w && my >= btn_rect.y && my < btn_rect.y + btn_rect.h;
+            let has_ql = self.quicklook.is_some();
+            if hot {
+                p.fill(btn_rect, 6.0, skin.hover);
+            }
+            let icon_color = if has_ql { pal.accent } else { pal.dim };
+            p.icon('👁', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            if !narrow {
+                p.text(
+                    label,
+                    rect(x + 12.0 + icon_size + 8.0, btn_y, btn_w - 12.0 - icon_size - 8.0 - 12.0, btn_h),
+                    TextStyle { size: 12.0, weight: 400, align: Align::Left, color: icon_color, wrap: false },
+                );
+            }
+        }
+    }
+
     fn paint_tab_strip(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette, skin: &Skin) {
-        let clip_rect = rect(0.0, 0.0, (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START), HEADER.min(h));
+        let clip_right = (w - CAPTION_W - TAB_ZONE_CAPTION_GAP).max(TAB_START);
+        let clip_rect = rect(0.0, 0.0, clip_right, HEADER.min(h));
         p.clip(clip_rect);
+
+        // Draw Layer1 elevated canvas background for the tab strip area (merges into toolbar)
+        let tab_strip_bg = rect(0.0, 0.0, clip_right, HEADER);
+        p.fill(tab_strip_bg, 10.0, skin.layer1); // 10dp top-left radius
+
+        // App icon (16x16) at left
+        let icon_y = (HEADER - APP_ICON_SIZE) / 2.0;
+        p.icon(g::FOLDER_FILLED, rect(APP_ICON_X, icon_y, APP_ICON_SIZE, APP_ICON_SIZE), 16.0, skin.folder_icon);
+
         let active = self.workspace.active_pane().active;
         for tab_box in self.tab_boxes(w) {
             let tab = &self.workspace.active_pane().tabs[tab_box.index];
             let is_active = tab_box.index == active;
             let hot = self.hover.is_some_and(|(mx, my)| tab_box.rect.contains(mx, my));
             let r = tab_box.rect;
+
+            // Connected tabs: rounded top shoulders (10dp), merge into Layer1 surface
+            let tab_radius = 10.0;
+            let tab_bg = rect(r.x, r.y, r.w, r.h);
+
             if is_active {
-                p.fill(rect(r.x, r.y + 1.5, r.w, r.h), 9.0, black_alpha(if pal.dark { 0.16 } else { 0.05 }));
-                let fill = if self.high_contrast {
-                    pal.accent
-                } else if pal.dark {
-                    rgb(0x252932).alpha(0.96)
-                } else {
-                    rgb(0xFFFFFF).alpha(0.96)
-                };
-                p.fill(r, 9.0, fill);
-                p.stroke(
-                    r,
-                    9.0,
-                    1.0,
-                    if self.high_contrast {
-                        pal.on_accent
-                    } else if pal.dark {
-                        rgb(0xFFFFFF).alpha(0.12)
-                    } else {
-                        rgb(0x000000).alpha(0.08)
-                    },
-                );
+                // Active tab: elevated Layer1 surface with specular rim
+                p.fill(tab_bg, tab_radius, skin.layer1);
+                p.stroke(tab_bg, tab_radius, 1.0, skin.border);
             } else if hot {
-                p.fill(r, 9.0, skin.hover);
-            } else {
-                p.fill(
-                    r,
-                    9.0,
-                    if self.high_contrast {
-                        pal.card
-                    } else if pal.dark {
-                        rgb(0xFFFFFF).alpha(0.028)
-                    } else {
-                        rgb(0x000000).alpha(0.022)
-                    },
-                );
+                // Hover pill
+                let hover_rect = rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+                p.fill(hover_rect, 8.0, skin.hover);
             }
+
             let title_color = if is_active {
                 if self.high_contrast {
                     pal.on_accent
@@ -4477,21 +5060,28 @@ impl FilesView {
             } else {
                 pal.dim.alpha(0.84)
             };
-            let mut text_x = r.x + 12.0;
+
+            let mut text_x = r.x + 16.0;
             if tab.pinned {
-                let pin_area = rect(r.x + 10.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
+                let pin_area = rect(r.x + 12.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
                 let pin_color = if is_active && self.high_contrast { pal.on_accent } else { pal.accent.alpha(0.92) };
                 p.icon(g::PIN, pin_area, 9.0, pin_color);
-                text_x = r.x + 27.0;
+                text_x = r.x + 30.0;
             }
-            let close_reserve = if tab.pinned { 10.0 } else { 28.0 };
+
+            // Close button: hidden on pinned tabs
+            let close_reserve = if tab.pinned { 12.0 } else { 36.0 };
             let max_w = (r.x + r.w - close_reserve - text_x).max(0.0);
             let label = fit_text(p, &tab.title, 12.5, if is_active { 600 } else { 450 }, max_w);
             p.text(&label, rect(text_x, r.y, max_w, r.h), TextStyle { size: 12.5, weight: if is_active { 600 } else { 450 }, align: Align::Left, color: title_color, wrap: false });
+
+            // Active indicator: subtle accent line at bottom
             if is_active {
-                let bar_w = (r.w - 24.0).max(0.0);
-                p.fill(rect(r.x + 12.0, r.y + r.h - 2.0, bar_w, 2.0), 1.0, if self.high_contrast { pal.on_accent } else { pal.accent });
+                let bar_w = (r.w - 32.0).max(0.0);
+                p.fill(rect(r.x + 16.0, r.y + r.h - 2.0, bar_w, 2.0), 1.0, if self.high_contrast { pal.on_accent } else { pal.accent });
             }
+
+            // Close button (hidden on pinned tabs)
             if !tab.pinned && (is_active || hot) {
                 let c = tab_box.close;
                 let close_hot = self.hover.is_some_and(|(mx, my)| c.contains(mx, my));
@@ -4520,42 +5110,32 @@ impl FilesView {
                 };
                 p.text("×", rect(c.x, c.y - 1.0, c.w, c.h), TextStyle { size: 14.0, weight: 500, align: Align::Center, color: close_color, wrap: false });
             }
+
+            // Focus ring for keyboard navigation
+            if is_active && self.focus_visible && !self.high_contrast {
+                let focus_rect = rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+                p.stroke(focus_rect, 8.0, 2.0, pal.accent);
+            }
         }
+
+        // + button (new tab)
         let plus = self.tab_plus_rect(w);
         let plus_hot = self.hover.is_some_and(|(mx, my)| plus.contains(mx, my));
-        if plus_hot {
-            p.fill(plus, 7.0, skin.hover);
-        } else {
-            p.fill(
-                plus,
-                7.0,
-                if self.high_contrast {
-                    pal.card
-                } else if pal.dark {
-                    rgb(0xFFFFFF).alpha(0.035)
-                } else {
-                    rgb(0x000000).alpha(0.028)
-                },
-            );
-            p.stroke(
-                plus,
-                7.0,
-                1.0,
-                if self.high_contrast {
-                    pal.line
-                } else if pal.dark {
-                    rgb(0xFFFFFF).alpha(0.07)
-                } else {
-                    rgb(0x000000).alpha(0.06)
-                },
-            );
+        let plus_bg = if plus_hot { skin.hover } else { skin.layer2 };
+        p.fill(plus, 8.0, plus_bg);
+        p.stroke(plus, 8.0, 1.0, if plus_hot { skin.border } else { skin.line });
+        p.text("+", plus, TextStyle { size: 18.0, weight: 600, align: Align::Center, color: if plus_hot { pal.text } else { pal.dim }, wrap: false });
+
+        // Focus ring for + button
+        if plus_hot && self.focus_visible && !self.high_contrast {
+            p.stroke(plus, 8.0, 2.0, pal.accent);
         }
-        p.text("+", plus, TextStyle { size: 17.0, weight: 400, align: Align::Center, color: if plus_hot { pal.text } else { pal.dim }, wrap: false });
+
         p.unclip();
     }
 
     fn paint_split(&self, p: &mut Painter, w: f32, h: f32, sidebar: f32, pal: &Palette, skin: &Skin) {
-        let top = HEADER + TOOLBAR;
+        let top = self.bars_top();
         let area = rect(sidebar, top, (w - sidebar).max(0.0), (h - STATUS - top).max(0.0));
         if area.w < 160.0 || area.h < 100.0 {
             return;
@@ -4728,7 +5308,7 @@ impl FilesView {
         );
 
         let search = rect(card.x + 18.0, card.y + 14.0, card.w - 36.0, 48.0);
-        p.fill(search, 12.0, if self.high_contrast { pal.card } else { skin.recessed });
+        p.fill(search, 12.0, if self.high_contrast { pal.card } else { skin.layer2 });
         p.stroke(search, 12.0, 1.0, if self.high_contrast { pal.line } else { skin.border });
         p.icon(g::SEARCH, rect(search.x + 14.0, search.y, 20.0, search.h), 15.0, pal.dim);
         if palette.query.is_empty() {
@@ -4989,37 +5569,37 @@ fn black_alpha(alpha: f32) -> smooth_core::color::Color {
 
 #[derive(Clone, Copy)]
 struct Skin {
-    chrome: Color,
-    sidebar: Color,
-    canvas: Color,
-    column: Color,
-    status: Color,
-    line: Color,
-    hover: Color,
-    selected: Color,
-    recessed: Color,
-    border: Color,
+    // 3-tier Fluent 2 semantic layers
+    layer0: Color, // glass chrome / sidebar
+    layer1: Color, // elevated rounded content canvas
+    layer2: Color, // recessed wells / cards
+    // Additional semantic tokens
+    line: Color,     // hairlines, dividers
+    hover: Color,    // hover states
+    selected: Color, // selection bg
+    border: Color,   // 1px specular rim on Layer1
     folder_icon: Color,
     doc_icon: Color,
     code_icon: Color,
     media_icon: Color,
     close_hover: Color,
     on_close: Color,
+    // Accent for drive bars
+    accent_amber: Color,
+    accent_red: Color,
 }
 
 impl Skin {
     fn new(pal: &Palette, high_contrast: bool) -> Self {
         if high_contrast {
+            // Opaque fail-closed HC — no alpha, system colours only
             return Skin {
-                chrome: pal.card,
-                sidebar: pal.card,
-                canvas: pal.card,
-                column: pal.card,
-                status: pal.card,
+                layer0: pal.card,
+                layer1: pal.card,
+                layer2: pal.card,
                 line: pal.line,
                 hover: pal.raised,
                 selected: pal.accent,
-                recessed: pal.well,
                 border: pal.line,
                 folder_icon: pal.text,
                 doc_icon: pal.text,
@@ -5027,45 +5607,49 @@ impl Skin {
                 media_icon: pal.text,
                 close_hover: pal.accent,
                 on_close: pal.on_accent,
+                accent_amber: pal.warn,
+                accent_red: pal.bad,
             };
         }
         if pal.dark {
             Skin {
-                chrome: rgb(0x181A1F).alpha(0.82),
-                sidebar: rgb(0x1C1F26).alpha(0.80),
-                canvas: rgb(0x121418).alpha(0.10),
-                column: rgb(0x16181D).alpha(0.78),
-                status: rgb(0x181A1F).alpha(0.90),
+                // Layer0: glass chrome/sidebar — 80% opaque dark glass
+                layer0: rgb(0x181A1F).alpha(0.80),
+                // Layer1: elevated canvas — slightly lighter, 10dp top-left radius + 1px specular rim
+                layer1: rgb(0x1C1F26).alpha(0.95),
+                // Layer2: recessed wells/cards
+                layer2: rgb(0x0D0F13).alpha(0.60),
                 line: rgb(0xFFFFFF).alpha(0.06),
                 hover: rgb(0xFFFFFF).alpha(0.08),
                 selected: rgb(0xFFFFFF).alpha(0.075),
-                recessed: rgb(0x0D0F13).alpha(0.55),
-                border: rgb(0xFFFFFF).alpha(0.10),
+                border: rgb(0xFFFFFF).alpha(0.12), // specular rim
                 folder_icon: rgb(0xE8B84B),
                 doc_icon: rgb(0xB9BFC9),
                 code_icon: rgb(0x9BB7DA),
                 media_icon: rgb(0xA79BEA),
                 close_hover: rgb(0xC42B1C),
                 on_close: rgb(0xFFFFFF),
+                accent_amber: rgb(0xF0A500),
+                accent_red: rgb(0xE81123),
             }
         } else {
             Skin {
-                chrome: rgb(0xF3F4F6).alpha(0.94),
-                sidebar: rgb(0xEFF1F4).alpha(0.90),
-                canvas: rgb(0xFAFAFB).alpha(0.12),
-                column: rgb(0xF5F6F8).alpha(0.90),
-                status: rgb(0xF3F4F6).alpha(0.94),
-                line: rgb(0x000000).alpha(0.07),
-                hover: rgb(0x000000).alpha(0.05),
-                selected: rgb(0x000000).alpha(0.055),
-                recessed: rgb(0x000000).alpha(0.035),
+                // Light theme
+                layer0: rgb(0xFFFFFF).alpha(0.86),
+                layer1: rgb(0xF3F3F3).alpha(0.98),
+                layer2: rgb(0xE8E8E8).alpha(0.70),
+                line: rgb(0x000000).alpha(0.06),
+                hover: rgb(0x000000).alpha(0.06),
+                selected: rgb(0x0060C0).alpha(0.12),
                 border: rgb(0x000000).alpha(0.10),
-                folder_icon: rgb(0xD99A2B),
-                doc_icon: rgb(0x6F7681),
-                code_icon: rgb(0x4C6B9A),
-                media_icon: rgb(0x7A63C7),
-                close_hover: rgb(0xC42B1C),
+                folder_icon: rgb(0xBF8C00),
+                doc_icon: rgb(0x323130),
+                code_icon: rgb(0x0060C0),
+                media_icon: rgb(0x881798),
+                close_hover: rgb(0xA4262C),
                 on_close: rgb(0xFFFFFF),
+                accent_amber: rgb(0xBF8C00),
+                accent_red: rgb(0xA4262C),
             }
         }
     }
