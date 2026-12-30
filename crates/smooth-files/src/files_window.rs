@@ -615,8 +615,53 @@ impl FilesWindow {
     }
 
     pub fn refresh(&mut self) {
+        if let Some((id, archive, prefix)) = self.view.refresh_archive_request() {
+            jobs::files_archive(&self.link, self.view.session(), id, archive, prefix);
+            return;
+        }
         let folder = self.view.folder().to_path_buf();
         self.request(folder, None);
+    }
+
+    pub fn refresh_select(&mut self, select: Option<PathBuf>) {
+        let folder = self.view.folder().to_path_buf();
+        self.request(folder, select);
+    }
+
+    pub fn open_archive(&mut self, archive: PathBuf) {
+        if let Some((_, cancel)) = self.active.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending = None;
+        self.watch = None;
+        if let Some((id, archive, prefix)) = self.view.begin_archive(archive) {
+            jobs::files_archive(&self.link, self.view.session(), id, archive, prefix);
+            self.sync_title();
+        }
+    }
+
+    pub fn start_archive(&mut self, id: u64, archive: PathBuf, prefix: Vec<String>) {
+        jobs::files_archive(&self.link, self.view.session(), id, archive, prefix);
+        self.sync_title();
+    }
+
+    pub fn on_archive_listing(
+        &mut self,
+        window: u64,
+        id: u64,
+        archive: PathBuf,
+        prefix: Vec<String>,
+        result: std::result::Result<smooth_platform::archive::ArchiveListing, smooth_platform::archive::ArchiveError>,
+    ) -> bool {
+        self.view.apply_archive_listing(window, id, archive, prefix, result)
+    }
+
+    pub fn start_extract(&mut self, archive: PathBuf, own_folder: bool) {
+        jobs::files_extract(&self.link, self.view.session(), archive, own_folder);
+    }
+
+    pub fn start_compress_zip(&mut self, sources: Vec<PathBuf>, destination: PathBuf) {
+        jobs::files_compress_zip(&self.link, self.view.session(), sources, destination);
     }
 
     /// Refresh every visible pane touched by a history replay, without blocking the UI thread.

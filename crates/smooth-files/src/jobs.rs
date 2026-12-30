@@ -56,6 +56,15 @@ pub enum Msg {
     SearchBatch { window: u64, id: u64, batch: smooth_platform::search::SearchBatch },
     SearchDone { window: u64, id: u64, done: smooth_platform::search::SearchDone },
     QuickLookReady { window: u64, id: u64, result: smooth_platform::quicklook::QuickLookResult },
+    ArchiveListing { window: u64, id: u64, archive: PathBuf, prefix: Vec<String>, result: Result<smooth_platform::archive::ArchiveListing, smooth_platform::archive::ArchiveError> },
+    ArchiveDone { window: u64, action: ArchiveDoneKind, result: Result<PathBuf, smooth_platform::archive::ArchiveError> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveDoneKind {
+    ExtractHere,
+    ExtractFolder,
+    Compress,
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -222,5 +231,31 @@ pub fn files_quicklook(link: &Link, window: u64, id: u64, path: PathBuf, is_fold
                 link.send(Msg::QuickLookReady { window, id, result });
             }
         }
+    });
+}
+
+pub fn files_archive(link: &Link, window: u64, id: u64, archive: PathBuf, prefix: Vec<String>) {
+    let link = link.clone();
+    util::thread("files-archive", move || {
+        let joined = prefix.join("/");
+        let result = smooth_platform::archive::list_zip(&archive, &joined);
+        link.send(Msg::ArchiveListing { window, id, archive, prefix, result });
+    });
+}
+
+pub fn files_extract(link: &Link, window: u64, archive: PathBuf, own_folder: bool) {
+    let link = link.clone();
+    util::thread("files-extract", move || {
+        let result = if own_folder { smooth_platform::archive::extract_to_own_folder(&archive) } else { smooth_platform::archive::extract_here(&archive) };
+        let action = if own_folder { ArchiveDoneKind::ExtractFolder } else { ArchiveDoneKind::ExtractHere };
+        link.send(Msg::ArchiveDone { window, action, result });
+    });
+}
+
+pub fn files_compress_zip(link: &Link, window: u64, sources: Vec<PathBuf>, destination: PathBuf) {
+    let link = link.clone();
+    util::thread("files-compress", move || {
+        let result = smooth_platform::archive::compress_to_zip(&sources, &destination);
+        link.send(Msg::ArchiveDone { window, action: ArchiveDoneKind::Compress, result });
     });
 }

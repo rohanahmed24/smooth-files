@@ -47,6 +47,9 @@ pub enum MenuAction {
     SearchOpenNewTab,
     SearchCopyPath,
     MoreOptions,
+    ExtractHere,
+    ExtractToFolder,
+    CompressZip,
 }
 
 impl MenuAction {
@@ -66,6 +69,9 @@ impl MenuAction {
             Self::OpenTerminal => FileCommand::OpenInTerminal,
             Self::RevealExplorer => FileCommand::RevealInExplorer,
             Self::OpenExplorer => FileCommand::OpenInExplorer,
+            Self::ExtractHere => FileCommand::ExtractHere,
+            Self::ExtractToFolder => FileCommand::ExtractToFolder,
+            Self::CompressZip => FileCommand::CompressZip,
             Self::NewFolder => FileCommand::NewFolder,
             Self::Refresh => FileCommand::Refresh,
             Self::PinToSidebar
@@ -84,7 +90,7 @@ impl MenuAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuContext {
     pub selected: usize,
     pub clipboard_has_files: bool,
@@ -92,19 +98,22 @@ pub struct MenuContext {
     pub bookmarked: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
+    pub all_archives: bool,
+    pub can_compress: bool,
+    pub archive_stem: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
     pub action: MenuAction,
-    pub label: &'static str,
+    pub label: String,
     pub shortcut: &'static str,
     pub enabled: bool,
     pub separator_before: bool,
 }
 
-fn entry(action: MenuAction, label: &'static str, shortcut: &'static str, enabled: bool, separator_before: bool) -> MenuEntry {
-    MenuEntry { action, label, shortcut, enabled, separator_before }
+fn entry(action: MenuAction, label: impl Into<String>, shortcut: &'static str, enabled: bool, separator_before: bool) -> MenuEntry {
+    MenuEntry { action, label: label.into(), shortcut, enabled, separator_before }
 }
 
 /// Build the required item, empty-canvas or bookmark menu. Enablement is capability-only here;
@@ -130,6 +139,19 @@ pub fn entries_for(kind: MenuKind, ctx: MenuContext) -> Vec<MenuEntry> {
                 } else {
                     out.push(entry(MenuAction::PinToSidebar, tr("Pin to sidebar"), "", true, false));
                 }
+            }
+            if ctx.selected > 0 && ctx.all_archives {
+                out.push(entry(MenuAction::ExtractHere, tr("Extract here"), "", true, true));
+                if ctx.selected == 1 {
+                    let label = match ctx.archive_stem.as_deref() {
+                        Some(stem) => tr("Extract to {}\\").replace("{}", stem),
+                        None => tr("Extract to folder").to_string(),
+                    };
+                    out.push(entry(MenuAction::ExtractToFolder, label, "", true, false));
+                }
+            }
+            if ctx.selected > 0 && ctx.can_compress {
+                out.push(entry(MenuAction::CompressZip, tr("Compress to ZIP"), "", true, true));
             }
             out.push(entry(MenuAction::MoreOptions, tr("More options"), "", ctx.selected > 0, true));
             out
@@ -352,7 +374,7 @@ mod tests {
         assert_eq!(step(&e, 0, -1), Some(10));
         assert_eq!(last(&e), Some(10));
         assert_eq!(entries(MenuKind::Item, 1, false).last().unwrap().action, MenuAction::MoreOptions);
-        let all_off: Vec<MenuEntry> = vec![MenuEntry { action: MenuAction::Paste, label: "x", shortcut: "", enabled: false, separator_before: false }];
+        let all_off: Vec<MenuEntry> = vec![MenuEntry { action: MenuAction::Paste, label: "x".into(), shortcut: "", enabled: false, separator_before: false }];
         assert_eq!(first_enabled(&all_off), None);
         assert_eq!(step(&all_off, 0, 1), None);
     }

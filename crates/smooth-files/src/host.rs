@@ -9,6 +9,7 @@ use crate::transfer::ConflictAnswer;
 use crate::transfer_ui::TransferKind;
 use smooth_compose::gfx::Gfx;
 use smooth_core::config::{AppConfig, TransferVerify};
+use smooth_core::i18n::tr;
 use smooth_platform::{clipboard, dnd, fastcopy, fileops, shell_menu, startup, util};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -499,6 +500,44 @@ impl Host {
                         let _ = w.repaint(&self.st);
                     }
                 }
+                Msg::ArchiveListing { window, id, archive, prefix, result } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.on_archive_listing(window, id, archive, prefix, result) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                Msg::ArchiveDone { window, action, result } => {
+                    let now = self.now_ms();
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.view().session() != window {
+                        continue;
+                    }
+                    match &result {
+                        Ok(path) => {
+                            let toast = match action {
+                                crate::jobs::ArchiveDoneKind::Compress => tr("ZIP archive created"),
+                                _ => tr("Archive extracted"),
+                            };
+                            w.view_mut().show_toast(toast.to_string(), now);
+                            if action == crate::jobs::ArchiveDoneKind::Compress {
+                                let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                                if w.view().archive_view().is_none() && w.view().folder() == parent {
+                                    w.refresh_select(Some(path.clone()));
+                                } else {
+                                    w.refresh();
+                                }
+                            } else {
+                                w.refresh();
+                            }
+                        }
+                        Err(err) => {
+                            let detail = err.detail();
+                            let text = if detail.is_empty() { tr(err.key()).to_string() } else { format!("{}: {}", tr(err.key()), detail) };
+                            w.view_mut().show_toast(text, now);
+                        }
+                    }
+                    let _ = w.repaint(&self.st);
+                }
                 Msg::QuickLookReady { window, id, result } => {
                     if self.quicklook_cancel.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
                         self.quicklook_cancel = None;
@@ -802,11 +841,47 @@ impl Host {
                     w.refresh();
                 }
             }
+            Outcome::ArchiveLoad { id, archive, prefix } => {
+                if let Some(w) = self.files.as_mut() {
+                    w.start_archive(id, archive, prefix);
+                }
+            }
+            Outcome::ArchiveExtractHere { archives } => {
+                let now = self.now_ms();
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().show_toast(tr("Extracting…").to_string(), now);
+                    for archive in archives {
+                        w.start_extract(archive, false);
+                    }
+                }
+            }
+            Outcome::ArchiveExtractToFolder { archives } => {
+                let now = self.now_ms();
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().show_toast(tr("Extracting to its own folder…").to_string(), now);
+                    for archive in archives {
+                        w.start_extract(archive, true);
+                    }
+                }
+            }
+            Outcome::CompressZip { sources, destination } => {
+                let now = self.now_ms();
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().show_toast(tr("Compressing to ZIP…").to_string(), now);
+                    w.start_compress_zip(sources, destination);
+                }
+            }
             Outcome::OpenPath(path) => {
                 self.cancel_quicklook();
-                util::thread("files-open", move || {
-                    let _ = util::open_path(&path);
-                });
+                if smooth_core::archive::is_browseable_zip(&path) {
+                    if let Some(w) = self.files.as_mut() {
+                        w.open_archive(path);
+                    }
+                } else {
+                    util::thread("files-open", move || {
+                        let _ = util::open_path(&path);
+                    });
+                }
             }
             Outcome::Explore { path, select } => util::thread("files-explore", move || {
                 let _ = util::explore(&path, select.as_deref());

@@ -789,6 +789,9 @@ impl CommandRegistry {
             file(FileCommand::OpenInTerminal, "Open in Terminal", FileActions, "", &["shell", "console", "command"]),
             file(FileCommand::RevealInExplorer, "Reveal in Explorer", FileActions, "", &["explorer", "folder"]),
             file(FileCommand::OpenInExplorer, "Open in Explorer", FileActions, "", &["explorer", "folder"]),
+            file(FileCommand::ExtractHere, "Extract here", FileActions, "", &["archive", "unzip", "extract"]),
+            file(FileCommand::ExtractToFolder, "Extract to folder", FileActions, "", &["archive", "unzip", "folder"]),
+            file(FileCommand::CompressZip, "Compress to ZIP", FileActions, "", &["archive", "zip", "compress"]),
         ];
         Self { specs }
     }

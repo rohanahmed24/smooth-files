@@ -3,6 +3,7 @@
 //! Extracted from Smooth's Files feature. GPL-3.0-only; see NOTICE.md.
 #![allow(dead_code)]
 
+pub mod archive;
 pub mod clipboard;
 pub mod fastcopy;
 pub mod fileops;

@@ -24,6 +24,9 @@ pub enum FileCommand {
     RevealInExplorer,
     OpenInExplorer,
     Properties,
+    ExtractHere,
+    ExtractToFolder,
+    CompressZip,
 }
 
 impl FileCommand {

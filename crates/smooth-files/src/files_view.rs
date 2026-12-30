@@ -19,7 +19,7 @@ use smooth_core::workspace::{CommandMatch, CommandRef, CommandRegistry, Workspac
 use smooth_core::Rect;
 use smooth_platform::folder::{Known, ListError, Place, PlaceKind, Row};
 use smooth_platform::util::to_local;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +99,7 @@ pub enum WorkspacePreview {
     TransferCard,
     ConflictSheet,
     DndDropHighlight,
+    Archive,
 }
 
 /// One drop target in logical client coordinates. Zones are ordered by priority.
@@ -190,6 +191,10 @@ pub enum Outcome {
     OpenFolderNewTab { folder: PathBuf, select: Option<PathBuf> },
     QuickLookLoad { id: u64, path: PathBuf, is_folder: bool },
     QuickLookClose,
+    ArchiveLoad { id: u64, archive: PathBuf, prefix: Vec<String> },
+    ArchiveExtractHere { archives: Vec<PathBuf> },
+    ArchiveExtractToFolder { archives: Vec<PathBuf> },
+    CompressZip { sources: Vec<PathBuf>, destination: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +204,18 @@ struct Toast {
 }
 
 const TOAST_MS: u64 = 3_200;
+
+const ARCHIVE_BAR_H: f32 = 40.0;
+
+#[derive(Clone, Debug)]
+pub struct ArchiveView {
+    pub archive: PathBuf,
+    pub prefix: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub request_id: Option<u64>,
+    compressed: HashMap<PathBuf, u64>,
+}
 
 struct Request {
     id: u64,
@@ -387,6 +404,8 @@ pub struct FilesView {
     settings: Option<SettingsSheet>,
     quicklook: Option<QuickLookOverlay>,
     quicklook_id: u64,
+    archive: Option<ArchiveView>,
+    archive_seq: u64,
     show_hidden: bool,
     search_scope: SearchScope,
     search_id: u64,
@@ -465,6 +484,8 @@ impl FilesView {
             settings: None,
             quicklook: None,
             quicklook_id: 0,
+            archive: None,
+            archive_seq: 0,
             show_hidden: false,
             search_scope: SearchScope::ThisFolder,
             search_id: 0,
@@ -611,6 +632,9 @@ impl FilesView {
     }
 
     fn open_quicklook_for_current(&mut self) -> Outcome {
+        if self.archive.is_some() {
+            return Outcome::None;
+        }
         let item = if self.is_deep_results_view() {
             let total = self.deep_results.len();
             self.deep_selected.and_then(|pos| self.deep_results.get(pos).map(|hit| (hit.path.clone(), hit.name.clone(), hit.folder, hit.size, hit.modified, Some((pos, total)))))
@@ -852,6 +876,9 @@ impl FilesView {
 
     /// Owned, modal-aware hit-test snapshot for the OLE drop target. Logical coordinates.
     pub fn drop_zones(&self, w: f32, h: f32) -> Vec<DropZone> {
+        if self.archive.is_some() {
+            return Vec::new();
+        }
         if self.palette.is_some() || self.menu.is_some() || self.editor.is_some() || self.properties.is_some() || self.confirm_delete.is_some() || self.transfer.sheet.is_some() {
             return Vec::new();
         }
@@ -916,6 +943,9 @@ impl FilesView {
     /// Selected paths when a pointer press landed on a selected browser row (excluding empty space
     /// and chrome), for the drag threshold check in the host.
     pub fn drag_candidates(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Vec<PathBuf>> {
+        if self.archive.is_some() {
+            return None;
+        }
         if self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() || self.transfer.sheet.is_some() {
             return None;
         }
@@ -1061,6 +1091,35 @@ impl FilesView {
             WorkspacePreview::DndDropHighlight => {
                 self.drop_highlight = self.browser.entries().iter().find(|e| e.folder).map(|e| e.path.clone());
                 self.hover = None;
+            }
+            WorkspacePreview::Archive => {
+                self.settings = None;
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+                self.quicklook = None;
+                let archive = PathBuf::from(r"C:\Users\Ada\Downloads\project-assets.zip");
+                let prefix = vec!["design".to_string()];
+                let mut compressed = HashMap::new();
+                let mut entries = Vec::new();
+                let mut add = |name: &str, folder: bool, size: Option<u64>, csize: u64, modified: i64| {
+                    let path = PathBuf::from(format!("archive://{}/design/{}", archive.display(), name));
+                    if !folder {
+                        compressed.insert(path.clone(), csize);
+                    }
+                    entries.push(Entry { name: name.into(), path, folder, hidden: false, size, modified: Some(modified) });
+                };
+                add("exports", true, None, 0, 1_767_398_400);
+                add("brand-guidelines.pdf", false, Some(4_812_800), 1_482_000, 1_767_398_400);
+                add("launch-cover.fig", false, Some(1_248_512), 384_000, 1_767_398_400);
+                add("palette-tokens.json", false, Some(18_432), 4_096, 1_767_225_600);
+                self.browser.set_query("");
+                self.browser.set_entries(entries);
+                self.browser.clear_selection();
+                self.archive = Some(ArchiveView { archive, prefix, loading: false, error: None, request_id: None, compressed });
             }
             WorkspacePreview::ConflictSheet => {
                 self.transfer = crate::transfer_ui::preview_ui_conflict();
@@ -1295,8 +1354,171 @@ impl FilesView {
 
     /// Show a folder, optionally revealing an item. The requested folder becomes the displayed folder through
     /// `apply_listing`; old rows are cleared now because a new folder is being entered.
+    pub fn archive_view(&self) -> Option<&ArchiveView> {
+        self.archive.as_ref()
+    }
+
+    fn begin_archive_request(&mut self, prefix: Vec<String>) -> Outcome {
+        let Some(archive) = self.archive.as_ref().map(|a| a.archive.clone()) else {
+            return Outcome::None;
+        };
+        self.archive_seq = self.archive_seq.wrapping_add(1).max(1);
+        let id = self.archive_seq;
+        if let Some(a) = self.archive.as_mut() {
+            a.prefix = prefix.clone();
+            a.loading = true;
+            a.error = None;
+            a.request_id = Some(id);
+        }
+        self.loading = true;
+        self.error = None;
+        self.browser.set_query("");
+        self.browser.set_entries(Vec::new());
+        self.browser.clear_selection();
+        self.scroll_top = 0;
+        self.filter_focus = false;
+        Outcome::ArchiveLoad { id, archive, prefix }
+    }
+
+    pub fn begin_archive(&mut self, path: PathBuf) -> Option<(u64, PathBuf, Vec<String>)> {
+        if !smooth_core::archive::is_browseable_zip(&path) {
+            return None;
+        }
+        let _ = self.close_quicklook();
+        self.menu = None;
+        self.palette = None;
+        self.properties = None;
+        self.editor = None;
+        self.confirm_delete = None;
+        self.location_focus = false;
+        self.location_text.clear();
+        self.archive_seq = self.archive_seq.wrapping_add(1).max(1);
+        let id = self.archive_seq;
+        self.archive = Some(ArchiveView { archive: path.clone(), prefix: Vec::new(), loading: true, error: None, request_id: Some(id), compressed: HashMap::new() });
+        self.loading = true;
+        self.error = None;
+        self.browser.set_query("");
+        self.browser.set_entries(Vec::new());
+        self.browser.clear_selection();
+        self.scroll_top = 0;
+        self.filter_focus = false;
+        self.reset_search_state();
+        Some((id, path, Vec::new()))
+    }
+
+    pub fn refresh_archive_request(&mut self) -> Option<(u64, PathBuf, Vec<String>)> {
+        let (archive, prefix) = self.archive.as_ref().map(|a| (a.archive.clone(), a.prefix.clone()))?;
+        match self.begin_archive_request(prefix.clone()) {
+            Outcome::ArchiveLoad { id, archive, prefix } => Some((id, archive, prefix)),
+            _ => {
+                let _ = archive;
+                None
+            }
+        }
+    }
+
+    pub fn apply_archive_listing(
+        &mut self,
+        window: u64,
+        id: u64,
+        archive: PathBuf,
+        prefix: Vec<String>,
+        result: std::result::Result<smooth_platform::archive::ArchiveListing, smooth_platform::archive::ArchiveError>,
+    ) -> bool {
+        if !self.accepts(window) {
+            return false;
+        }
+        let current = self.archive.as_ref().is_some_and(|a| a.request_id == Some(id) && a.archive == archive && a.prefix == prefix);
+        if !current {
+            return false;
+        }
+        if let Some(a) = self.archive.as_mut() {
+            a.request_id = None;
+            a.loading = false;
+        }
+        self.loading = false;
+        match result {
+            Ok(listing) => {
+                let mut compressed = HashMap::new();
+                let entries = listing
+                    .entries
+                    .into_iter()
+                    .map(|row| {
+                        let key = PathBuf::from(format!("archive://{}/{}", archive.display(), row.virtual_path));
+                        compressed.insert(key.clone(), row.compressed);
+                        Entry { name: row.name, path: key, folder: row.folder, hidden: false, size: if row.folder { None } else { Some(row.size) }, modified: row.modified }
+                    })
+                    .collect();
+                if let Some(a) = self.archive.as_mut() {
+                    a.compressed = compressed;
+                    a.error = None;
+                }
+                self.error = None;
+                self.browser.set_entries(entries);
+                self.browser.clear_selection();
+                self.scroll_top = 0;
+            }
+            Err(err) => {
+                let detail = err.detail();
+                let message = if detail.is_empty() { tr(err.key()).to_string() } else { format!("{}: {}", tr(err.key()), detail) };
+                if let Some(a) = self.archive.as_mut() {
+                    a.error = Some(message.clone());
+                }
+                self.error = Some(message);
+                self.browser.set_entries(Vec::new());
+            }
+        }
+        true
+    }
+
+    fn archive_up(&mut self) -> Outcome {
+        let Some(a) = self.archive.as_ref() else {
+            return Outcome::None;
+        };
+        if !a.prefix.is_empty() {
+            let mut prefix = a.prefix.clone();
+            prefix.pop();
+            return self.begin_archive_request(prefix);
+        }
+        let Some(a) = self.archive.take() else {
+            return Outcome::None;
+        };
+        let parent = a.archive.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.loading = false;
+        self.error = None;
+        self.browser.set_query("");
+        self.browser.set_entries(Vec::new());
+        self.browser.navigate(parent.clone());
+        self.workspace.set_active_path(&parent);
+        self.session_dirty = true;
+        self.scroll_top = 0;
+        self.filter_focus = false;
+        self.reset_search_state();
+        Outcome::Navigate(parent)
+    }
+
+    fn crumb_view(&self) -> Vec<(String, PathBuf)> {
+        if let Some(a) = self.archive.as_ref() {
+            let root = a.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| a.archive.display().to_string());
+            let mut out = vec![(root, PathBuf::from("archive://root"))];
+            for (i, seg) in a.prefix.iter().enumerate() {
+                out.push((seg.clone(), PathBuf::from(format!("archive://{}", i + 1))));
+            }
+            out
+        } else {
+            self.browser.crumbs()
+        }
+    }
+
+    fn archive_bar_buttons(&self, w: f32) -> (Rect, Rect) {
+        let x = Self::sidebar_width(w) + 14.0;
+        let y = HEADER + TOOLBAR + 5.0;
+        (rect(x, y, 164.0, 30.0), rect(x + 176.0, y, 228.0, 30.0))
+    }
+
     pub fn show(&mut self, folder: PathBuf, select: Option<PathBuf>) -> u64 {
         let _ = self.close_quicklook();
+        self.archive = None;
         self.menu = None;
         self.properties = None;
         self.palette = None;
@@ -1321,6 +1543,9 @@ impl FilesView {
     }
 
     fn search_bar_visible(&self) -> bool {
+        if self.archive.is_some() {
+            return false;
+        }
         self.filter_focus || !self.browser.query().is_empty() || self.search_scope == SearchScope::Subfolders
     }
 
@@ -1337,7 +1562,7 @@ impl FilesView {
     }
 
     fn columns_top(&self) -> f32 {
-        HEADER + TOOLBAR + self.search_bar_height()
+        HEADER + TOOLBAR + self.search_bar_height() + if self.archive.is_some() { ARCHIVE_BAR_H } else { 0.0 }
     }
 
     fn rows_top(&self) -> f32 {
@@ -1477,6 +1702,9 @@ impl FilesView {
     }
 
     pub fn apply_listing(&mut self, id: u64, folder: PathBuf, result: Result<Vec<Row>, ListError>) -> bool {
+        if self.archive.is_some() {
+            return false;
+        }
         let Some(request) = self.requested.as_ref() else {
             return false;
         };
@@ -1725,6 +1953,20 @@ impl FilesView {
     }
 
     fn activate_at(&mut self, position: usize) -> Outcome {
+        if let Some(a) = self.archive.as_ref() {
+            let Some(&index) = self.browser.visible_indices().get(position) else {
+                return Outcome::None;
+            };
+            let Some(entry) = self.browser.entries().get(index).cloned() else {
+                return Outcome::None;
+            };
+            if entry.folder {
+                let mut prefix = a.prefix.clone();
+                prefix.push(entry.name);
+                return self.begin_archive_request(prefix);
+            }
+            return Outcome::Changed;
+        }
         match self.browser.activate(position) {
             Activation::EnterFolder(path) => {
                 self.browser.navigate(path.clone());
@@ -1773,6 +2015,9 @@ impl FilesView {
         if y >= toolbar_y && y < toolbar_y + TOOLBAR {
             for (index, hit) in [(0usize, 14.0f32), (1, 48.0), (2, 82.0)] {
                 if x >= hit && x < hit + 30.0 {
+                    if self.archive.is_some() {
+                        return if matches!(index, 0 | 2) { self.archive_up() } else { Outcome::Changed };
+                    }
                     let moved = match index {
                         0 => self.browser.back(),
                         1 => self.browser.forward(),
@@ -1799,7 +2044,7 @@ impl FilesView {
                 return Outcome::Changed;
             }
             // Breadcrumbs use the same layout as paint, including collapsed ancestors.
-            let crumbs = self.browser.crumbs();
+            let crumbs = self.crumb_view();
             let widths: Vec<f32> = crumbs
                 .iter()
                 .enumerate()
@@ -1814,6 +2059,10 @@ impl FilesView {
                 if x >= piece.x && x < piece.x + piece.width {
                     if let Some(index) = piece.index {
                         if !piece.current {
+                            if self.archive.is_some() {
+                                let prefix = self.archive.as_ref().map(|a| a.prefix[..index.min(a.prefix.len())].to_vec()).unwrap_or_default();
+                                return self.begin_archive_request(prefix);
+                            }
                             let target = crumbs[index].1.clone();
                             if target != self.browser.folder() {
                                 self.browser.navigate(target.clone());
@@ -2010,6 +2259,23 @@ impl FilesView {
         }
         let sidebar = Self::sidebar_width(w);
         let rows_y = self.rows_top();
+        if self.archive.is_some() && rect(sidebar, HEADER + TOOLBAR, (w - sidebar).max(0.0), ARCHIVE_BAR_H).contains(x, y) {
+            if right {
+                return Outcome::Changed;
+            }
+            let (here, folder) = self.archive_bar_buttons(w);
+            let archive = self.archive.as_ref().map(|a| a.archive.clone()).unwrap_or_default();
+            if here.contains(x, y) {
+                return Outcome::ArchiveExtractHere { archives: vec![archive] };
+            }
+            if folder.contains(x, y) {
+                return Outcome::ArchiveExtractToFolder { archives: vec![archive] };
+            }
+            return Outcome::Changed;
+        }
+        if self.archive.is_some() && right && x >= sidebar && y >= self.rows_top() {
+            return Outcome::None;
+        }
         if self.is_deep_results_view() {
             let rows = self.active_rows_for(h);
             if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
@@ -2145,7 +2411,10 @@ impl FilesView {
     }
 
     fn menu_context(&self, kind: MenuKind, bookmark_index: Option<usize>) -> MenuContext {
-        let selected = self.selected_paths().len();
+        let selected_paths = self.selected_paths();
+        let selected = selected_paths.len();
+        let all_archives = selected > 0 && selected_paths.iter().all(|p| smooth_core::archive::archive_kind(p).is_some_and(|k| k.extractable()));
+        let archive_stem = if selected == 1 && all_archives { selected_paths[0].file_name().map(|n| smooth_core::archive::archive_stem(&n.to_string_lossy())) } else { None };
         let single_folder_path = if kind == MenuKind::Item { self.selected_single_folder() } else { None };
         let bookmarked = match kind {
             MenuKind::Item => single_folder_path.as_deref().is_some_and(|p| self.bookmarks.contains(p)),
@@ -2156,7 +2425,17 @@ impl FilesView {
             (MenuKind::Bookmark, Some(idx)) => (idx > 0 && idx < self.bookmarks.len(), idx + 1 < self.bookmarks.len()),
             _ => (false, false),
         };
-        MenuContext { selected, clipboard_has_files: self.clipboard_has_files, single_folder: single_folder_path.is_some(), bookmarked, can_move_up, can_move_down }
+        MenuContext {
+            selected,
+            clipboard_has_files: self.clipboard_has_files,
+            single_folder: single_folder_path.is_some(),
+            bookmarked,
+            can_move_up,
+            can_move_down,
+            all_archives,
+            can_compress: selected > 0,
+            archive_stem,
+        }
     }
 
     fn open_menu_at(&mut self, kind: MenuKind, x: f32, y: f32, w: f32, h: f32) {
@@ -2370,6 +2649,9 @@ impl FilesView {
     }
 
     fn keyboard_menu(&mut self) -> Outcome {
+        if self.archive.is_some() {
+            return Outcome::None;
+        }
         let (vw, vh) = self.viewport.get();
         if self.body() == Body::Rows {
             if let Some(pos) = self.browser.cursor_position() {
@@ -2798,6 +3080,7 @@ impl FilesView {
     }
 
     fn finish_navigation(&mut self, path: PathBuf) -> Outcome {
+        self.archive = None;
         self.scroll_top = 0;
         self.filter_focus = false;
         self.location_focus = false;
@@ -2809,6 +3092,52 @@ impl FilesView {
     /// Shared command entry point for keyboard, context menu (Phase 2) and accessibility.
     /// Commands requiring shell operations return `Deferred` without mutating selection or files.
     pub fn dispatch_command(&mut self, command: FileCommand) -> Outcome {
+        if self.archive.is_some() {
+            match &command {
+                FileCommand::NavigateBack | FileCommand::NavigateUp => return self.archive_up(),
+                FileCommand::NavigateForward => return Outcome::None,
+                FileCommand::Refresh => return self.begin_archive_request(self.archive.as_ref().map(|a| a.prefix.clone()).unwrap_or_default()),
+                FileCommand::Open => {
+                    let paths = self.selected_paths();
+                    if paths.len() == 1 {
+                        if let Some(a) = self.archive.as_ref() {
+                            if let Some(entry) = self.browser.entries().iter().find(|e| e.path == paths[0] && e.folder).cloned() {
+                                let mut prefix = a.prefix.clone();
+                                prefix.push(entry.name);
+                                return self.begin_archive_request(prefix);
+                            }
+                        }
+                    }
+                    return Outcome::None;
+                }
+                FileCommand::ExtractHere => {
+                    if let Some(a) = self.archive.as_ref() {
+                        return Outcome::ArchiveExtractHere { archives: vec![a.archive.clone()] };
+                    }
+                    return Outcome::None;
+                }
+                FileCommand::ExtractToFolder => {
+                    if let Some(a) = self.archive.as_ref() {
+                        return Outcome::ArchiveExtractToFolder { archives: vec![a.archive.clone()] };
+                    }
+                    return Outcome::None;
+                }
+                FileCommand::CompressZip => return Outcome::None,
+                FileCommand::Copy
+                | FileCommand::Cut
+                | FileCommand::Paste
+                | FileCommand::Rename
+                | FileCommand::Delete
+                | FileCommand::DeletePermanently
+                | FileCommand::NewFolder
+                | FileCommand::CopyPath
+                | FileCommand::OpenInTerminal
+                | FileCommand::RevealInExplorer
+                | FileCommand::OpenInExplorer
+                | FileCommand::Properties => return Outcome::None,
+                _ => {}
+            }
+        }
         match command {
             FileCommand::NavigateBack => match self.browser.back() {
                 Some(path) => self.finish_navigation(path),
@@ -2943,6 +3272,30 @@ impl FilesView {
                 }
             }
             FileCommand::OpenInExplorer => Outcome::Explore { path: self.browser.folder().to_path_buf(), select: None },
+            FileCommand::ExtractHere => {
+                let archives: Vec<PathBuf> = self.selected_paths().into_iter().filter(|p| smooth_core::archive::archive_kind(p).is_some_and(|k| k.extractable())).collect();
+                if archives.is_empty() {
+                    Outcome::None
+                } else {
+                    Outcome::ArchiveExtractHere { archives }
+                }
+            }
+            FileCommand::ExtractToFolder => {
+                let paths = self.selected_paths();
+                if paths.len() == 1 && smooth_core::archive::archive_kind(&paths[0]).is_some_and(|k| k.extractable()) {
+                    Outcome::ArchiveExtractToFolder { archives: paths }
+                } else {
+                    Outcome::None
+                }
+            }
+            FileCommand::CompressZip => {
+                let sources = self.selected_paths();
+                if sources.is_empty() {
+                    Outcome::None
+                } else {
+                    Outcome::CompressZip { sources, destination: self.browser.folder().to_path_buf() }
+                }
+            }
             other => Outcome::Deferred(other),
         }
     }
@@ -3284,6 +3637,9 @@ impl FilesView {
             return self.dispatch_command(command);
         }
         if !alt && vk == 0x08 {
+            if self.archive.is_some() {
+                return self.archive_up();
+            }
             if let Some(path) = self.browser.back() {
                 return self.finish_navigation(path);
             }
@@ -3445,7 +3801,7 @@ impl FilesView {
         p.fill(rect(0.0, ty + TOOLBAR.min((h - ty).max(0.0)) - 1.0, w, 1.0), 0.0, skin.line);
         for (i, glyph) in ["←", "→", "↑"].iter().enumerate() {
             let x = 14.0 + i as f32 * 34.0;
-            let can = [self.browser.can_back(), self.browser.can_forward(), self.browser.can_up()][i];
+            let can = if self.archive.is_some() { [true, false, true][i] } else { [self.browser.can_back(), self.browser.can_forward(), self.browser.can_up()][i] };
             let hit = rect(x, ty + 5.0, 30.0, 30.0);
             let visual = rect(x - 1.0, ty + 6.0, 32.0, 28.0);
             if can && hovered(hit) {
@@ -3471,7 +3827,7 @@ impl FilesView {
             text!(&self.location_text, rect(CRUMB_TEXT_X, ty + 5.0, (crumb_end - CRUMB_TEXT_X - 8.0).max(0.0), 30.0), 12.5, 400, pal.text, Align::Left);
             p.unclip();
         } else {
-            let crumbs = self.browser.crumbs();
+            let crumbs = self.crumb_view();
             let crumb_end = (filter.x - 10.0).max(CRUMB_TEXT_X);
             let pill = rect(CRUMB_PILL_X, ty + 5.0, (crumb_end - CRUMB_PILL_X).max(0.0), 30.0);
             if pill.w > 4.0 {
@@ -3606,6 +3962,24 @@ impl FilesView {
         p.unclip();
         p.fill(rect(sidebar, HEADER + TOOLBAR, 1.0, h - HEADER - TOOLBAR), 0.0, skin.line);
 
+        if let Some(a) = self.archive.as_ref() {
+            let by = HEADER + TOOLBAR;
+            p.fill(rect(sidebar + 1.0, by, (w - sidebar - 1.0).max(0.0), ARCHIVE_BAR_H), 0.0, skin.chrome);
+            p.fill(rect(sidebar + 1.0, by + ARCHIVE_BAR_H - 1.0, (w - sidebar - 1.0).max(0.0), 1.0), 0.0, skin.line);
+            let (here, folder) = self.archive_bar_buttons(w);
+            for (r, label) in [(here, tr("Extract here")), (folder, tr("Extract to folder..."))] {
+                p.fill(r, 7.0, if hovered(r) { skin.hover } else { skin.recessed });
+                p.stroke(r, 7.0, 1.0, skin.border);
+                text!(label, r, 12.0, 500, pal.text, Align::Center);
+            }
+            let name = a.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let info = format!("{} · {}", tr("Read-only archive"), name);
+            let ix = folder.x + folder.w + 14.0;
+            if ix < w - 16.0 {
+                text!(&info, rect(ix, by, (w - ix - 16.0).max(0.0), ARCHIVE_BAR_H), 11.5, 400, pal.dim, Align::Left);
+            }
+        }
+
         // Optional calm search scope bar (visible when searching or Subfolders scope is active).
         if self.search_bar_visible() {
             let sby = HEADER + TOOLBAR;
@@ -3693,7 +4067,7 @@ impl FilesView {
         };
         header(tr("Name"), columns.name_x, columns.name_w, SortKey::Name, Align::Left);
         header(tr("Size"), columns.size_x, columns.size_w - SIZE_RIGHT_PAD, SortKey::Size, Align::Right);
-        header(tr("Type"), columns.type_x, columns.type_w, SortKey::Kind, Align::Left);
+        header(if self.archive.is_some() { tr("Compressed") } else { tr("Type") }, columns.type_x, columns.type_w, SortKey::Kind, Align::Left);
         header(tr("Modified"), columns.modified_x, columns.modified_w, SortKey::Modified, Align::Left);
         p.fill(rect(sidebar, cy + COLUMN - 1.0, w - sidebar, 1.0), 0.0, skin.line);
 
@@ -3875,7 +4249,18 @@ impl FilesView {
                     }
                     text!(&size_text(entry), rect(columns.size_x, y, columns.size_w - SIZE_RIGHT_PAD, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Right);
                     if columns.type_w > 0.0 {
-                        text!(&type_text(entry), rect(columns.type_x, y, columns.type_w, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Left);
+                        let kind = if entry.folder {
+                            "—".to_string()
+                        } else if let Some(c) = self.archive.as_ref().and_then(|a| a.compressed.get(&entry.path)).copied() {
+                            if c >= 1_048_576 {
+                                format!("{:.1} MB", c as f64 / 1_048_576.0)
+                            } else {
+                                format!("{} KB", c.div_ceil(1024))
+                            }
+                        } else {
+                            type_text(entry)
+                        };
+                        text!(&kind, rect(columns.type_x, y, columns.type_w, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Left);
                     }
                     text!(
                         &modified_text(entry.modified, self.utc_times),
@@ -3955,7 +4340,7 @@ impl FilesView {
                 } else {
                     pal.dim
                 };
-                text!(entry.label, rect(row.x + 10.0, row.y, (row.w - 94.0).max(0.0), row.h), 12.5, 400, fg, Align::Left);
+                text!(&entry.label, rect(row.x + 10.0, row.y, (row.w - 94.0).max(0.0), row.h), 12.5, 400, fg, Align::Left);
                 if !entry.shortcut.is_empty() {
                     text!(entry.shortcut, rect(row.x + row.w - 86.0, row.y, 78.0, row.h), 11.0, 400, hint, Align::Right);
                 }
