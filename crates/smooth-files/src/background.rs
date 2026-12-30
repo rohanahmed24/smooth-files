@@ -5,13 +5,14 @@ use crate::files_window::{push_host_event, FilesEvent};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const DAEMON_CLASS: PCWSTR = w!("SmoothFilesBackground");
 pub(crate) const WM_APP_HOTKEY: u32 = 0x8001;
 pub(crate) const WM_APP_QUIT: u32 = 0x8002;
 const VK_E: u16 = 0x45;
+const VK_MENU_MASK: u8 = 0xE8;
 
 fn exe_hash() -> u64 {
     let path = std::env::current_exe().unwrap_or_default();
@@ -86,7 +87,6 @@ pub fn create_daemon() -> Result<HWND> {
 
 static HOOK_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static E_SWALLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WIN_SWALLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -107,21 +107,21 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let target = HOOK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
         if target != 0 {
             if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && vk == VK_E && win_down && !modifiers {
-                WIN_SWALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
                 if !E_SWALLOW.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     unsafe {
                         if PostMessageW(Some(HWND(target as *mut _)), WM_APP_HOTKEY, WPARAM(0), LPARAM(0)).is_err() {
                             E_SWALLOW.store(false, std::sync::atomic::Ordering::Relaxed);
                             return CallNextHookEx(None, code, wparam, lparam);
                         }
+                        // Neutral menu-mask key prevents Start from opening, while the real Win key-up
+                        // is passed through so Windows never keeps the Windows key logically held down.
+                        keybd_event(VK_MENU_MASK, 0, KEYBD_EVENT_FLAGS(0), 0);
+                        keybd_event(VK_MENU_MASK, 0, KEYEVENTF_KEYUP, 0);
                     }
                 }
                 return LRESULT(1);
             }
             if (message == WM_KEYUP || message == WM_SYSKEYUP) && vk == VK_E && E_SWALLOW.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                return LRESULT(1);
-            }
-            if (message == WM_KEYUP || message == WM_SYSKEYUP) && (vk == VK_LWIN.0 || vk == VK_RWIN.0) && WIN_SWALLOW.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 return LRESULT(1);
             }
         }
@@ -132,14 +132,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 pub fn install_hook(target: HWND) -> Result<HHOOK> {
     HOOK_TARGET.store(target.0 as isize, std::sync::atomic::Ordering::Relaxed);
     E_SWALLOW.store(false, std::sync::atomic::Ordering::Relaxed);
-    WIN_SWALLOW.store(false, std::sync::atomic::Ordering::Relaxed);
     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) }
 }
 
 pub fn uninstall_hook(hook: HHOOK) {
     HOOK_TARGET.store(0, std::sync::atomic::Ordering::Relaxed);
     E_SWALLOW.store(false, std::sync::atomic::Ordering::Relaxed);
-    WIN_SWALLOW.store(false, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         let _ = UnhookWindowsHookEx(hook);
     }
