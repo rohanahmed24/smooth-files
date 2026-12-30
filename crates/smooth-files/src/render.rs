@@ -42,7 +42,7 @@ pub fn run(args: &RenderArgs) -> Result<()> {
                 p.fill(smooth_core::rect(0.0, hf * 0.56, wf * 0.52, hf * 0.44), 0.0, pal.good.alpha(0.68));
             }
             p.fill(smooth_core::rect(0.0, 0.0, w as f32, h as f32), 0.0, base);
-            view.paint(p, w as f32, h as f32, &pal);
+            view.paint(p, w as f32, h as f32, &pal, args.glass);
         })?;
     }
     save_png(&args.out, &Pixels { w: pw, h: ph, bgra: last })?;

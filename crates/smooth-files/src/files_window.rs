@@ -910,7 +910,7 @@ impl FilesWindow {
         let view = &self.view;
         layer.paint(w, hgt, scale, |p| {
             p.fill(rect(0.0, 0.0, w, hgt), 0.0, base);
-            view.paint(p, w, hgt, &pal);
+            view.paint(p, w, hgt, &pal, self.glass);
         })?;
         crate::files_uia::publish(h, &self.view, w, hgt, scale);
         Ok(())

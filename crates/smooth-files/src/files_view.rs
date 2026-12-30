@@ -4646,10 +4646,10 @@ impl FilesView {
         }
     }
 
-    pub fn paint(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette) {
+    pub fn paint(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette, glass: bool) {
         self.viewport.set((w, h));
         let filter = Self::filter_rect(w);
-        let skin = Skin::new(pal, self.high_contrast);
+        let skin = Skin::new(pal, self.high_contrast, glass);
         let (mx, my) = self.hover.unwrap_or((-10000.0, -10000.0));
         let hovered = |r: Rect| mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
         macro_rules! text {
@@ -4661,7 +4661,6 @@ impl FilesView {
         // Header and custom caption controls.
         p.fill(rect(0.0, 0.0, w, HEADER.min(h)), 0.0, skin.layer0);
         p.fill(rect(0.0, HEADER.min(h) - 1.0, w, 1.0), 0.0, skin.line);
-        text!(tr("Files"), rect(16.0, 0.0, 68.0, HEADER.min(h)), 13.5, 600, pal.text, Align::Left);
         self.paint_tab_strip(p, w, h, pal, &skin);
         let bw = 46.0;
         for (i, glyph) in ["–", "□", "×"].iter().enumerate() {
@@ -5018,7 +5017,7 @@ impl FilesView {
         // Content area: Grid tiles or Details rows.
         let rows_y = if grid_mode { cy } else { cy + COLUMN };
         let area = rect(sidebar, rows_y, w - sidebar, (h - STATUS - rows_y).max(0.0));
-        p.fill(area, 0.0, skin.layer1);
+        p.fill(area, 0.0, skin.canvas);
         if self.drop_highlight.as_deref() == Some(self.browser.folder()) {
             p.stroke(rect(area.x + 2.0, area.y + 2.0, (area.w - 4.0).max(0.0), (area.h - 4.0).max(0.0)), 5.0, 1.5, pal.accent);
         }
@@ -5238,7 +5237,7 @@ impl FilesView {
                 p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
             }
             let icon_color = if has_ql { pal.accent } else { pal.dim };
-            p.icon('👁', rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            p.icon(g::QUICK_LOOK, rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
             text!(&label, rect(seg_rect.x + 28.0, seg_y, (seg_rect.w - 32.0).max(0.0), seg_h), 11.5, 400, icon_color, Align::Left);
         }
 
@@ -5256,7 +5255,7 @@ impl FilesView {
                 p.fill(seg_rect, 6.0, pal.accent.alpha(0.15));
             }
             let icon_color = if is_split { pal.accent } else { pal.dim };
-            p.icon('⧉', rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
+            p.icon(g::SPLIT, rect(seg_rect.x + 10.0, seg_y + (seg_h - 14.0) / 2.0, 14.0, 14.0), 14.0, icon_color);
             text!(&label, rect(seg_rect.x + 28.0, seg_y, (seg_rect.w - 32.0).max(0.0), seg_h), 11.5, 400, icon_color, Align::Left);
         }
 
@@ -5474,7 +5473,7 @@ impl FilesView {
             if hot {
                 p.fill(btn_rect, 6.0, skin.hover);
             }
-            p.icon(g::FOLDER_FILLED, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
+            p.icon(g::NEW_FOLDER, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
             if !narrow {
                 p.text(
                     label,
@@ -5525,7 +5524,7 @@ impl FilesView {
                     pal.faint.alpha(0.5)
                 }
             };
-            p.icon('✂', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::CUT, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5572,7 +5571,7 @@ impl FilesView {
                     pal.faint.alpha(0.5)
                 }
             };
-            p.icon('📋', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::COPY, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5619,7 +5618,7 @@ impl FilesView {
                     pal.faint.alpha(0.5)
                 }
             };
-            p.icon('📄', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::PASTE, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5670,7 +5669,7 @@ impl FilesView {
                     pal.faint.alpha(0.5)
                 }
             };
-            p.icon('✏', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::RENAME, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5717,7 +5716,7 @@ impl FilesView {
                     pal.faint.alpha(0.5)
                 }
             };
-            p.icon('🗑', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::DELETE, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5741,7 +5740,7 @@ impl FilesView {
             if hot {
                 p.fill(btn_rect, 6.0, skin.hover);
             }
-            p.icon('⇅', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
+            p.icon(g::SORT, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, pal.text);
             if !narrow {
                 p.text(
                     label,
@@ -5767,7 +5766,7 @@ impl FilesView {
                 p.fill(btn_rect, 6.0, skin.hover);
             }
             let icon_color = if is_split { pal.accent } else { pal.dim };
-            p.icon('⧉', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::SPLIT, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -5789,7 +5788,7 @@ impl FilesView {
                 p.fill(btn_rect, 6.0, skin.hover);
             }
             let icon_color = if has_ql { pal.accent } else { pal.dim };
-            p.icon('👁', rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
+            p.icon(g::QUICK_LOOK, rect(x + 12.0, btn_y + (btn_h - icon_size) / 2.0, icon_size, icon_size), icon_size, icon_color);
             if !narrow {
                 p.text(
                     label,
@@ -6510,7 +6509,8 @@ fn black_alpha(alpha: f32) -> smooth_core::color::Color {
 struct Skin {
     // 3-tier Fluent 2 semantic layers
     layer0: Color, // glass chrome / sidebar
-    layer1: Color, // elevated rounded content canvas
+    layer1: Color, // elevated rounded chrome / cards
+    canvas: Color, // content canvas under live host backdrop
     layer2: Color, // recessed wells / cards
     // Additional semantic tokens
     line: Color,     // hairlines, dividers
@@ -6529,12 +6529,13 @@ struct Skin {
 }
 
 impl Skin {
-    fn new(pal: &Palette, high_contrast: bool) -> Self {
+    fn new(pal: &Palette, high_contrast: bool, glass: bool) -> Self {
         if high_contrast {
             // Opaque fail-closed HC — no alpha, system colours only
             return Skin {
                 layer0: pal.card,
                 layer1: pal.card,
+                canvas: pal.card,
                 layer2: pal.card,
                 line: pal.line,
                 hover: pal.raised,
@@ -6554,8 +6555,10 @@ impl Skin {
             Skin {
                 // Layer0: glass chrome/sidebar — 80% opaque dark glass
                 layer0: rgb(0x181A1F).alpha(0.80),
-                // Layer1: elevated canvas — slightly lighter, 10dp top-left radius + 1px specular rim
+                // Layer1: elevated chrome / cards
                 layer1: rgb(0x1C1F26).alpha(0.95),
+                // Content canvas: translucent over live host backdrop, otherwise nearly opaque
+                canvas: rgb(0x1C1F26).alpha(if glass { 0.42 } else { 0.95 }),
                 // Layer2: recessed wells/cards
                 layer2: rgb(0x0D0F13).alpha(0.60),
                 line: rgb(0xFFFFFF).alpha(0.06),
@@ -6576,6 +6579,7 @@ impl Skin {
                 // Light theme
                 layer0: rgb(0xFFFFFF).alpha(0.86),
                 layer1: rgb(0xF3F3F3).alpha(0.98),
+                canvas: rgb(0xF3F3F3).alpha(if glass { 0.42 } else { 0.98 }),
                 layer2: rgb(0xE8E8E8).alpha(0.70),
                 line: rgb(0x000000).alpha(0.06),
                 hover: rgb(0x000000).alpha(0.06),
@@ -6814,6 +6818,20 @@ mod tests {
                 assert!(body.contrast(scene) >= 4.5, "text contrast dark={dark}: {}", body.contrast(scene));
                 assert!(hint.contrast(scene) >= 4.5, "hint contrast dark={dark}: {}", hint.contrast(scene));
             }
+        }
+    }
+
+    #[test]
+    fn live_glass_content_layer_keeps_backdrop_transmission() {
+        for dark in [true, false] {
+            let pal = Palette::new(dark, smooth_core::color::rgb(0x4f7cff), 0.72);
+            let solid = Skin::new(&pal, false, false);
+            let live = Skin::new(&pal, false, true);
+            let hc = Skin::new(&high_contrast_palette(), true, true);
+            assert!(solid.canvas.a > 0.90, "solid canvas must stay nearly opaque");
+            assert!(live.canvas.a < 0.50, "live glass canvas must transmit the host backdrop");
+            assert!(solid.layer1.a > 0.90 && live.layer1.a > 0.90, "chrome must keep its solidity");
+            assert_eq!(hc.canvas.a, 1.0, "High Contrast must remain opaque");
         }
     }
 
