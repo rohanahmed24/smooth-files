@@ -95,6 +95,23 @@ fn path_id(path: &Path) -> usize {
 }
 
 fn build_snapshot(view: &FilesView, w: f32, h: f32) -> Snap {
+    if let Some((title, _subtitle, modal, open_r, close_r)) = view.uia_quicklook(w, h) {
+        let nodes = vec![
+            Node {
+                id: LIST_ID,
+                parent: 0,
+                kind: Kind::List,
+                name: format!("{}: {title}", smooth_core::i18n::tr("Quick Look")),
+                path: PathBuf::from("quicklook"),
+                r: modal,
+                selected: false,
+                focused: false,
+            },
+            Node { id: 2, parent: LIST_ID, kind: Kind::Row, name: smooth_core::i18n::tr("Open").to_string(), path: PathBuf::from("quicklook/open"), r: open_r, selected: false, focused: false },
+            Node { id: 3, parent: LIST_ID, kind: Kind::Row, name: smooth_core::i18n::tr("Close").to_string(), path: PathBuf::from("quicklook/close"), r: close_r, selected: true, focused: true },
+        ];
+        return Snap { nodes, focus: 3 };
+    }
     if let Some((modal, items)) = view.uia_settings_items(w, h) {
         let mut nodes = Vec::with_capacity(items.len() + 1);
         nodes.push(Node { id: LIST_ID, parent: 0, kind: Kind::List, name: smooth_core::i18n::tr("Settings").to_string(), path: PathBuf::from("settings"), r: modal, selected: false, focused: false });
@@ -565,6 +582,19 @@ mod tests {
         assert!(rows[0].focused);
         assert!(rows[0].name.contains(smooth_core::i18n::tr("Theme")));
         assert_eq!(s.focus, rows[0].id);
+    }
+
+    #[test]
+    fn snapshot_exposes_quicklook_dialog_and_close_contract() {
+        let mut view = FilesView::fixture();
+        view.preview_workspace(crate::files_view::WorkspacePreview::QuickLookImage, 1000.0, 680.0);
+        let s = build_snapshot(&view, 1000.0, 680.0);
+        assert!(s.nodes[0].name.contains(smooth_core::i18n::tr("Quick Look")));
+        let close = s.nodes.iter().find(|n| n.path == Path::new("quicklook/close")).expect("close node");
+        assert!(close.focused);
+        assert_eq!(s.focus, close.id);
+        assert_eq!(view.uia_invoke(&close.path), crate::files_view::Outcome::QuickLookClose);
+        assert!(!view.quicklook_open());
     }
 
     #[test]

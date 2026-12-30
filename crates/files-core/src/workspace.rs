@@ -656,6 +656,7 @@ pub enum WorkspaceCommand {
     OpenSettings,
     ToggleHiddenFiles,
     SearchSubfolders,
+    QuickLook,
 }
 
 impl WorkspaceCommand {
@@ -767,6 +768,7 @@ impl CommandRegistry {
             work(WorkspaceCommand::OpenSettings, "Open settings", View, "Ctrl+,", &["settings", "preferences", "theme", "glass", "config"]),
             work(WorkspaceCommand::ToggleHiddenFiles, "Toggle hidden files", View, "Ctrl+H", &["hidden", "dotfiles", "show", "visibility"]),
             work(WorkspaceCommand::SearchSubfolders, "Search subfolders", Navigation, "Ctrl+Shift+F", &["deep", "recursive", "find", "search", "subfolders"]),
+            work(WorkspaceCommand::QuickLook, "Quick Look", View, "Space", &["quicklook", "preview", "space", "inspect"]),
             file(FileCommand::Open, "Open", Navigation, "Enter", &["enter", "item"]),
             file(FileCommand::NavigateBack, "Back", Navigation, "Alt+Left", &["history", "previous"]),
             file(FileCommand::NavigateForward, "Forward", Navigation, "Alt+Right", &["history", "next"]),

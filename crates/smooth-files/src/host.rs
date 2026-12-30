@@ -116,12 +116,14 @@ pub struct Host {
     drop_registration: Option<dnd::DropRegistration>,
     drag_origin: Option<(i32, i32, Vec<PathBuf>)>,
     search_cancel: Option<(u64, Arc<std::sync::atomic::AtomicBool>)>,
+    quicklook_cancel: Option<(u64, Arc<std::sync::atomic::AtomicBool>)>,
     ole: Option<dnd::OleGuard>,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         self.cancel_deep_search();
+        self.cancel_quicklook();
         let _ = self.drop_registration.take();
     }
 }
@@ -190,6 +192,7 @@ pub fn run_mode(explicit_folder: Option<PathBuf>, fallback_home: PathBuf, backgr
         drop_registration: None,
         drag_origin: None,
         search_cancel: None,
+        quicklook_cancel: None,
         ole,
     };
     if background {
@@ -496,6 +499,15 @@ impl Host {
                         let _ = w.repaint(&self.st);
                     }
                 }
+                Msg::QuickLookReady { window, id, result } => {
+                    if self.quicklook_cancel.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+                        self.quicklook_cancel = None;
+                    }
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.view_mut().on_quicklook_ready(window, id, result) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
             }
             if self.quitting {
                 break;
@@ -510,6 +522,7 @@ impl Host {
                 E::BackgroundHotkey => self.background_hotkey(),
                 E::BackgroundQuit => {
                     self.cancel_deep_search();
+                    self.cancel_quicklook();
                     self.persist_session_now();
                     self.quitting = true;
                 }
@@ -523,6 +536,10 @@ impl Host {
         match e {
             E::Close => {
                 self.cancel_deep_search();
+                self.cancel_quicklook();
+                if let Some(w) = self.files.as_mut() {
+                    let _ = w.view_mut().close_quicklook();
+                }
                 self.persist_session_now();
                 if self.background {
                     if self.transfer_pending.is_some() {
@@ -775,6 +792,7 @@ impl Host {
             Outcome::None | Outcome::Changed | Outcome::Deferred(_) => {}
             Outcome::Navigate(path) => {
                 self.cancel_deep_search();
+                self.cancel_quicklook();
                 if let Some(w) = self.files.as_mut() {
                     w.show(path, None);
                 }
@@ -784,9 +802,12 @@ impl Host {
                     w.refresh();
                 }
             }
-            Outcome::OpenPath(path) => util::thread("files-open", move || {
-                let _ = util::open_path(&path);
-            }),
+            Outcome::OpenPath(path) => {
+                self.cancel_quicklook();
+                util::thread("files-open", move || {
+                    let _ = util::open_path(&path);
+                });
+            }
             Outcome::Explore { path, select } => util::thread("files-explore", move || {
                 let _ = util::explore(&path, select.as_deref());
             }),
@@ -925,12 +946,31 @@ impl Host {
             }
             Outcome::OpenFolderNewTab { folder, select } => {
                 self.cancel_deep_search();
+                self.cancel_quicklook();
                 if let Some(w) = self.files.as_mut() {
                     w.show(folder, select);
                 }
             }
+            Outcome::QuickLookLoad { id, path, is_folder } => self.start_quicklook(id, path, is_folder),
+            Outcome::QuickLookClose => self.cancel_quicklook(),
         }
         self.persist_dirty();
+    }
+
+    fn cancel_quicklook(&mut self) {
+        if let Some((_, cancel)) = self.quicklook_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn start_quicklook(&mut self, id: u64, path: PathBuf, is_folder: bool) {
+        self.cancel_quicklook();
+        let Some(session) = self.files.as_ref().map(|w| w.session()) else {
+            return;
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.quicklook_cancel = Some((id, cancel.clone()));
+        crate::jobs::files_quicklook(&self.link, session, id, path, is_folder, smooth_core::quicklook::MAX_IMAGE_DIM, cancel);
     }
 
     fn apply_settings_action(&mut self, action: SettingsAction) {

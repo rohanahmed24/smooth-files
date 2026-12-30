@@ -8,6 +8,7 @@ pub mod fastcopy;
 pub mod fileops;
 pub mod folder;
 pub mod image;
+pub mod quicklook;
 pub mod search;
 pub mod startup;
 pub mod stats;

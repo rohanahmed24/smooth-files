@@ -55,6 +55,7 @@ pub enum Msg {
     DndDrop { destination: PathBuf, sources: Vec<PathBuf>, mode: smooth_platform::fastcopy::TransferMode },
     SearchBatch { window: u64, id: u64, batch: smooth_platform::search::SearchBatch },
     SearchDone { window: u64, id: u64, done: smooth_platform::search::SearchDone },
+    QuickLookReady { window: u64, id: u64, result: smooth_platform::quicklook::QuickLookResult },
 }
 
 pub fn files_list(link: &Link, window: u64, id: u64, folder: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -210,5 +211,16 @@ pub fn files_search(link: &Link, window: u64, id: u64, opts: smooth_platform::se
             batch_link.send(Msg::SearchBatch { window, id, batch });
         });
         link.send(Msg::SearchDone { window, id, done });
+    });
+}
+
+pub fn files_quicklook(link: &Link, window: u64, id: u64, path: PathBuf, is_folder: bool, max_dim: u32, cancel: Arc<std::sync::atomic::AtomicBool>) {
+    let link = link.clone();
+    util::thread("files-quicklook", move || {
+        if let Some(result) = smooth_platform::quicklook::load_preview(&path, is_folder, max_dim, &cancel) {
+            if !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                link.send(Msg::QuickLookReady { window, id, result });
+            }
+        }
     });
 }

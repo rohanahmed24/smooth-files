@@ -319,6 +319,26 @@ impl Bitmap {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
         Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
     }
+
+    /// Explicitly release any uploaded D2D GPU bitmap so item switching/closing frees VRAM immediately.
+    pub fn release_gpu(&self) {
+        *self.gpu.borrow_mut() = None;
+    }
+
+    pub fn has_gpu(&self) -> bool {
+        self.gpu.borrow().is_some()
+    }
+}
+
+/// Compute an aspect-preserved centered rectangle inside `bounds`, capping upscale at `max_scale`.
+pub fn fit_rect(bounds: Rect, src_w: u32, src_h: u32, max_scale: f32) -> Rect {
+    if src_w == 0 || src_h == 0 || bounds.w <= 0.0 || bounds.h <= 0.0 {
+        return rect(bounds.x, bounds.y, 0.0, 0.0);
+    }
+    let scale = (bounds.w / src_w as f32).min(bounds.h / src_h as f32).min(max_scale.max(0.01));
+    let w = (src_w as f32 * scale).max(1.0);
+    let h = (src_h as f32 * scale).max(1.0);
+    bounds.center(w, h)
 }
 
 pub struct Painter<'a> {
@@ -684,6 +704,14 @@ impl<'a> Painter<'a> {
         let to = r(self.at(a).center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
+    /// Aspect-preserved fitted image with rounded corners inside `a`, capping upscale at `max_scale`.
+    pub fn image_fit_rounded(&self, b: &Bitmap, a: Rect, radius: f32, max_scale: f32, opacity: f32) {
+        let fitted = fit_rect(a, b.w, b.h, max_scale);
+        if fitted.w <= 0.0 || fitted.h <= 0.0 || !self.sees(fitted) {
+            return;
+        }
+        self.image(b, fitted, radius, opacity);
+    }
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
         let r = self.at(r);
@@ -724,5 +752,33 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_rect_preserves_aspect_ratio_and_caps_upscale() {
+        let bounds = rect(10.0, 20.0, 400.0, 200.0);
+        // Landscape 1600x800 fits exact 400x200
+        let land = fit_rect(bounds, 1600, 800, 2.0);
+        assert!((land.w - 400.0).abs() < 0.01 && (land.h - 200.0).abs() < 0.01);
+        // Portrait 400x800 fits 100x200 centered
+        let port = fit_rect(bounds, 400, 800, 2.0);
+        assert!((port.w - 100.0).abs() < 0.01 && (port.h - 200.0).abs() < 0.01);
+        assert!((port.x - 160.0).abs() < 0.01);
+        // Tiny 32x32 icon respects max_scale = 2.0 -> 64x64
+        let tiny = fit_rect(bounds, 32, 32, 2.0);
+        assert!((tiny.w - 64.0).abs() < 0.01 && (tiny.h - 64.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bitmap_release_gpu_clears_slot_cleanly() {
+        let bmp = Bitmap::new(4, 4, vec![0u8; 4 * 4 * 4]);
+        assert!(!bmp.has_gpu());
+        bmp.release_gpu();
+        assert!(!bmp.has_gpu());
     }
 }

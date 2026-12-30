@@ -10,6 +10,7 @@ mod files_window;
 mod history;
 mod host;
 mod jobs;
+mod quicklook_ui;
 mod render;
 mod settings_ui;
 mod state;

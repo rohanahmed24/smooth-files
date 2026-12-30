@@ -1,5 +1,6 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
 use crate::context_menu::{self, MenuAction, MenuContext, MenuEntry, MenuKind, MenuLayout};
+use crate::quicklook_ui::{QuickLookAction, QuickLookLayout, QuickLookOverlay};
 use crate::settings_ui::{SettingsAction, SettingsSheet};
 use crate::transfer_ui::{CardAction, ConflictDecision, ConflictOutcome, TransferUi};
 use crate::ui::g;
@@ -92,6 +93,9 @@ pub enum WorkspacePreview {
     Bookmarks,
     Settings,
     Search,
+    QuickLookImage,
+    QuickLookText,
+    QuickLookFolder,
     TransferCard,
     ConflictSheet,
     DndDropHighlight,
@@ -184,6 +188,8 @@ pub enum Outcome {
     CancelDeepSearch,
     RevealInFolder { folder: PathBuf, item: PathBuf },
     OpenFolderNewTab { folder: PathBuf, select: Option<PathBuf> },
+    QuickLookLoad { id: u64, path: PathBuf, is_folder: bool },
+    QuickLookClose,
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +385,8 @@ pub struct FilesView {
     split_path: PathBuf,
     transfer: TransferUi,
     settings: Option<SettingsSheet>,
+    quicklook: Option<QuickLookOverlay>,
+    quicklook_id: u64,
     show_hidden: bool,
     search_scope: SearchScope,
     search_id: u64,
@@ -455,6 +463,8 @@ impl FilesView {
             clipboard_has_files: false,
             transfer: TransferUi::default(),
             settings: None,
+            quicklook: None,
+            quicklook_id: 0,
             show_hidden: false,
             search_scope: SearchScope::ThisFolder,
             search_id: 0,
@@ -566,6 +576,124 @@ impl FilesView {
         let sheet = self.settings.as_ref()?;
         let l = crate::settings_ui::SettingsLayout::new(w, h);
         Some((l.modal, sheet.accessibility_items(w, h)))
+    }
+
+    pub fn uia_quicklook(&self, w: f32, h: f32) -> Option<(String, String, Rect, Rect, Rect)> {
+        let ql = self.quicklook.as_ref()?;
+        let l = QuickLookLayout::new(w, h);
+        Some((ql.name.clone(), ql.subtitle(), l.modal, l.open_btn, l.close))
+    }
+
+    #[cfg(test)]
+    pub fn quicklook_open(&self) -> bool {
+        self.quicklook.is_some()
+    }
+
+    /// Explicitly close Quick-Look and dispose any retained D2D GPU bitmap.
+    pub fn close_quicklook(&mut self) -> Outcome {
+        if let Some(mut ql) = self.quicklook.take() {
+            ql.dispose_bitmap();
+            self.focus_visible = true;
+            Outcome::QuickLookClose
+        } else {
+            Outcome::None
+        }
+    }
+
+    pub fn on_quicklook_ready(&mut self, window: u64, id: u64, result: smooth_platform::quicklook::QuickLookResult) -> bool {
+        if !self.accepts(window) || id != self.quicklook_id {
+            return false;
+        }
+        let Some(ql) = self.quicklook.as_mut() else {
+            return false;
+        };
+        ql.apply_result(result)
+    }
+
+    fn open_quicklook_for_current(&mut self) -> Outcome {
+        let item = if self.is_deep_results_view() {
+            let total = self.deep_results.len();
+            self.deep_selected.and_then(|pos| self.deep_results.get(pos).map(|hit| (hit.path.clone(), hit.name.clone(), hit.folder, hit.size, hit.modified, Some((pos, total)))))
+        } else {
+            let visible = self.browser.visible_indices();
+            let total = visible.len();
+            let pos = self.browser.cursor_position().or_else(|| visible.iter().position(|&idx| self.browser.is_selected(idx)));
+            pos.and_then(|p| {
+                let &idx = visible.get(p)?;
+                let e = self.browser.entries().get(idx)?;
+                Some((e.path.clone(), e.name.clone(), e.folder, e.size, e.modified, Some((p, total))))
+            })
+        };
+        let Some((path, name, is_folder, size, modified, position)) = item else {
+            return Outcome::None;
+        };
+        if let Some(mut prev) = self.quicklook.take() {
+            prev.dispose_bitmap();
+        }
+        self.menu = None;
+        self.properties = None;
+        self.palette = None;
+        self.confirm_delete = None;
+        self.editor = None;
+        self.filter_focus = false;
+        self.location_focus = false;
+        self.location_text.clear();
+        self.quicklook_id = self.quicklook_id.wrapping_add(1).max(1);
+        let id = self.quicklook_id;
+        self.quicklook = Some(QuickLookOverlay::loading(path.clone(), name, is_folder, size, modified, position));
+        Outcome::QuickLookLoad { id, path, is_folder }
+    }
+
+    fn step_quicklook(&mut self, delta: i32, rows: usize) -> Outcome {
+        if self.is_deep_results_view() {
+            let total = self.deep_results.len();
+            let current = self.deep_selected.unwrap_or(0);
+            let Some(next) = smooth_core::quicklook::step_visible_index(current, total, delta) else {
+                return Outcome::None;
+            };
+            self.deep_selected = Some(next);
+            let deep_rows = self.active_rows_for(self.viewport.get().1).max(1);
+            self.reveal_deep_selection(deep_rows);
+            let hit = self.deep_results[next].clone();
+            self.quicklook_id = self.quicklook_id.wrapping_add(1).max(1);
+            let id = self.quicklook_id;
+            if let Some(ql) = self.quicklook.as_mut() {
+                ql.switch_to(hit.path.clone(), hit.name, hit.folder, hit.size, hit.modified, Some((next, total)));
+            }
+            return Outcome::QuickLookLoad { id, path: hit.path, is_folder: hit.folder };
+        }
+        let total = self.browser.visible_indices().len();
+        let current = self.browser.cursor_position().unwrap_or(0);
+        let Some(next) = smooth_core::quicklook::step_visible_index(current, total, delta) else {
+            return Outcome::None;
+        };
+        self.browser.click(next, false, false);
+        self.reveal_cursor(rows);
+        let Some(entry) = self.entry_at_position(next) else {
+            return Outcome::None;
+        };
+        self.quicklook_id = self.quicklook_id.wrapping_add(1).max(1);
+        let id = self.quicklook_id;
+        if let Some(ql) = self.quicklook.as_mut() {
+            ql.switch_to(entry.path.clone(), entry.name, entry.folder, entry.size, entry.modified, Some((next, total)));
+        }
+        Outcome::QuickLookLoad { id, path: entry.path, is_folder: entry.folder }
+    }
+
+    fn open_quicklook_target(&mut self, path: PathBuf) -> Outcome {
+        let is_folder = self.quicklook.as_ref().is_some_and(|ql| ql.is_folder);
+        let _ = self.close_quicklook();
+        if is_folder {
+            self.browser.navigate(path.clone());
+            self.workspace.set_active_path(&path);
+            self.session_dirty = true;
+            self.scroll_top = 0;
+            self.filter_focus = false;
+            self.reset_search_state();
+            Outcome::Navigate(path)
+        } else {
+            Outcome::OpenPath(path)
+        }
     }
 
     /// Host refreshes this capability before Press/Key instead of waiting for WM_CLIPBOARDUPDATE.
@@ -895,6 +1023,36 @@ impl FilesView {
                 self.deep_selected = Some(0);
                 self.deep_scroll = 0;
             }
+            WorkspacePreview::QuickLookImage => {
+                self.quicklook = Some(QuickLookOverlay::preview_image());
+                self.settings = None;
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+            }
+            WorkspacePreview::QuickLookText => {
+                self.quicklook = Some(QuickLookOverlay::preview_text());
+                self.settings = None;
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+            }
+            WorkspacePreview::QuickLookFolder => {
+                self.quicklook = Some(QuickLookOverlay::preview_folder());
+                self.settings = None;
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+            }
             WorkspacePreview::TransferCard => {
                 self.transfer = TransferUi::default();
                 self.transfer.now_ms = 5_000;
@@ -1075,7 +1233,7 @@ impl FilesView {
     }
 
     pub fn uia_select(&mut self, path: &Path, mode: smooth_core::files::browse::SelectionMode) -> Outcome {
-        if self.transfer.sheet.is_some() || self.settings.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || self.quicklook.is_some() {
             return Outcome::None;
         }
         if self.browser.select_path(path, mode) {
@@ -1087,7 +1245,7 @@ impl FilesView {
     }
 
     pub fn uia_focus(&mut self, path: &Path) -> Outcome {
-        if self.transfer.sheet.is_some() || self.settings.is_some() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || self.quicklook.is_some() {
             return Outcome::None;
         }
         if self.browser.focus_path(path) {
@@ -1100,6 +1258,17 @@ impl FilesView {
 
     pub fn uia_invoke(&mut self, path: &Path) -> Outcome {
         if self.transfer.sheet.is_some() || self.settings.is_some() {
+            return Outcome::None;
+        }
+        if self.quicklook.is_some() {
+            if path == Path::new("quicklook/close") {
+                return self.close_quicklook();
+            }
+            if path == Path::new("quicklook/open") {
+                if let Some(target) = self.quicklook.as_ref().map(|ql| ql.path.clone()) {
+                    return self.open_quicklook_target(target);
+                }
+            }
             return Outcome::None;
         }
         let Some(position) = self.browser.visible_indices().iter().position(|&i| self.browser.entries()[i].path.as_path() == path) else {
@@ -1127,6 +1296,7 @@ impl FilesView {
     /// Show a folder, optionally revealing an item. The requested folder becomes the displayed folder through
     /// `apply_listing`; old rows are cleared now because a new folder is being entered.
     pub fn show(&mut self, folder: PathBuf, select: Option<PathBuf>) -> u64 {
+        let _ = self.close_quicklook();
         self.menu = None;
         self.properties = None;
         self.palette = None;
@@ -1773,6 +1943,16 @@ impl FilesView {
                 action => Outcome::SettingsChanged(action),
             };
         }
+        if let Some(ql) = self.quicklook.as_mut() {
+            if right {
+                return Outcome::None;
+            }
+            return match ql.click(x, y, w, h) {
+                QuickLookAction::Close => self.close_quicklook(),
+                QuickLookAction::Open(path) => self.open_quicklook_target(path),
+                QuickLookAction::Changed | QuickLookAction::Consumed | QuickLookAction::None | QuickLookAction::Step(_) => Outcome::Changed,
+            };
+        }
         if self.transfer.card.is_some() {
             if right && self.transfer.card_contains(w, h, x, y) {
                 return Outcome::None;
@@ -1877,7 +2057,7 @@ impl FilesView {
     }
 
     pub fn double_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> Outcome {
-        if self.transfer.sheet.is_some() || self.settings.is_some() || self.transfer.card_contains(w, h, x, y) {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || self.quicklook.is_some() || self.transfer.card_contains(w, h, x, y) {
             return Outcome::None;
         }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
@@ -2422,6 +2602,13 @@ impl FilesView {
                     Outcome::Changed
                 }
             }
+            WorkspaceCommand::QuickLook => {
+                if self.quicklook.is_some() {
+                    self.close_quicklook()
+                } else {
+                    self.open_quicklook_for_current()
+                }
+            }
         }
     }
 
@@ -2516,6 +2703,10 @@ impl FilesView {
     pub fn wheel(&mut self, delta: i32, h: f32) -> Outcome {
         if self.transfer.sheet.is_some() || self.settings.is_some() {
             return Outcome::None;
+        }
+        if let Some(ql) = self.quicklook.as_mut() {
+            let vw = self.viewport.get().0;
+            return if ql.wheel(delta, vw, h) { Outcome::Changed } else { Outcome::None };
         }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
             return Outcome::None;
@@ -2775,6 +2966,22 @@ impl FilesView {
                 SettingsAction::None => Outcome::None,
                 SettingsAction::Consumed | SettingsAction::Changed => Outcome::Changed,
                 other => Outcome::SettingsChanged(other),
+            };
+        }
+        if self.quicklook.is_some() {
+            let (vw, vh) = self.viewport.get();
+            let action = self.quicklook.as_mut().map(|ql| ql.key(vk, vw, vh)).unwrap_or(QuickLookAction::None);
+            return match action {
+                QuickLookAction::Close => {
+                    if vk == 0x20 {
+                        self.swallow_char = true;
+                    }
+                    self.close_quicklook()
+                }
+                QuickLookAction::Open(path) => self.open_quicklook_target(path),
+                QuickLookAction::Step(delta) => self.step_quicklook(delta, rows),
+                QuickLookAction::Changed => Outcome::Changed,
+                QuickLookAction::None | QuickLookAction::Consumed => Outcome::None,
             };
         }
         if self.palette.is_some() {
@@ -3056,8 +3263,19 @@ impl FilesView {
                     let target = self.deep_selected.unwrap_or(0);
                     self.activate_deep_result(target)
                 }
+                0x20 if !ctrl && !shift && !alt && total > 0 => {
+                    self.swallow_char = true;
+                    self.open_quicklook_for_current()
+                }
                 _ => Outcome::None,
             };
+        }
+        if vk == 0x20 && !ctrl && !shift && !alt && !self.filter_focus && self.body() == Body::Rows {
+            let outcome = self.open_quicklook_for_current();
+            if outcome != Outcome::None {
+                self.swallow_char = true;
+                return outcome;
+            }
         }
         if vk == 0x5D || (vk == 0x79 && shift && !ctrl && !alt) {
             return self.keyboard_menu();
@@ -3146,7 +3364,7 @@ impl FilesView {
             self.swallow_char = false;
             return Outcome::None;
         }
-        if self.transfer.sheet.is_some() || self.settings.is_some() || c.is_control() {
+        if self.transfer.sheet.is_some() || self.settings.is_some() || self.quicklook.is_some() || c.is_control() {
             return Outcome::None;
         }
         if self.palette.is_some() {
@@ -3803,6 +4021,9 @@ impl FilesView {
             p.stroke(tr, 10.0, 1.0, border);
             p.fill(rect(tr.x + 12.0, tr.y + tr.h / 2.0 - 3.0, 6.0, 6.0), 3.0, pal.accent);
             text!(&toast.text, rect(tr.x + 26.0, tr.y, (tr.w - 38.0).max(0.0), tr.h), 12.0, 500, pal.text, Align::Left);
+        }
+        if let Some(ql) = &self.quicklook {
+            crate::quicklook_ui::paint_quicklook(p, ql, w, h, pal, self.high_contrast);
         }
         if let Some(sheet) = &self.settings {
             crate::settings_ui::paint_settings_sheet(p, sheet, w, h, pal, self.high_contrast);
@@ -5344,5 +5565,45 @@ mod tests {
         assert_eq!(view.key(0x1B, false, false, false, 15), Outcome::CancelDeepSearch);
         assert_eq!(view.search_scope, SearchScope::ThisFolder);
         assert_eq!(view.browser.query(), "");
+    }
+
+    #[test]
+    fn quicklook_space_opens_steps_disposes_and_closes_without_stealing_text_input() {
+        let mut view = FilesView::fixture();
+        // While filter box has focus, Space must NOT open Quick-Look.
+        view.filter_focus = true;
+        assert_eq!(view.key(0x20, false, false, false, 15), Outcome::None);
+        assert!(!view.quicklook_open());
+        view.filter_focus = false;
+
+        // Space on selected item opens Quick-Look and emits QuickLookLoad.
+        let first_id = match view.key(0x20, false, false, false, 15) {
+            Outcome::QuickLookLoad { id, .. } => id,
+            other => panic!("expected QuickLookLoad, got {other:?}"),
+        };
+        assert!(view.quicklook_open());
+
+        // Down arrow steps to next visible item cleanly with a new request id.
+        let second_id = match view.key(0x28, false, false, false, 15) {
+            Outcome::QuickLookLoad { id, .. } => id,
+            other => panic!("expected QuickLookLoad on step, got {other:?}"),
+        };
+        assert_ne!(first_id, second_id);
+        assert!(view.quicklook_open());
+
+        // Stale result from first_id is ignored cleanly.
+        let stale = smooth_platform::quicklook::QuickLookResult {
+            path: PathBuf::from(r"C:\stale.txt"),
+            name: "stale.txt".into(),
+            is_folder: false,
+            file_size: Some(1),
+            modified: None,
+            payload: smooth_platform::quicklook::QuickLookPayload::BinarySummary { file_size: 1 },
+        };
+        assert!(!view.on_quicklook_ready(view.session(), first_id, stale));
+
+        // Space or Escape closes cleanly and emits QuickLookClose.
+        assert_eq!(view.key(0x20, false, false, false, 15), Outcome::QuickLookClose);
+        assert!(!view.quicklook_open());
     }
 }
