@@ -1,0 +1,79 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set release version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
+            throw "Tag '$($env:GITHUB_REF_NAME)' is not a valid v<semver> tag."
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify Cargo version matches tag
+        shell: pwsh
+        run: |
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($cargoVersion -ne $env:VERSION) {
+            throw "Tag v$env:VERSION does not match Cargo.toml version $cargoVersion."
+          }
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build portable executable
+        run: cargo build --release --locked -p smooth-files --bin smooth-files
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -Version $env:VERSION -SkipBuild
+
+      - name: Assemble release assets and checksums
+        shell: pwsh
+        run: |
+          $assetDir = 'target/release-assets'
+          if (Test-Path -LiteralPath $assetDir) { Remove-Item -LiteralPath $assetDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $assetDir | Out-Null
+          Copy-Item -LiteralPath "target/installer/SmoothFiles-Setup-v$env:VERSION-x64.exe" -Destination $assetDir
+          Copy-Item -LiteralPath 'target/release/smooth-files.exe' -Destination $assetDir
+          $lines = Get-ChildItem -LiteralPath $assetDir -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object Name |
+            ForEach-Object { "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+          Set-Content -LiteralPath (Join-Path $assetDir 'SHA256SUMS.txt') -Value $lines -Encoding ascii
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmoothFiles-v${{ env.VERSION }}
+          path: target/release-assets/*
+
+      - name: Attach assets to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release-assets/SmoothFiles-Setup-v${{ env.VERSION }}-x64.exe
+            target/release-assets/smooth-files.exe
+            target/release-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
