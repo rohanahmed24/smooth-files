@@ -306,6 +306,15 @@ fn conflict_entry(src: &Path, dst: &Path, src_size: u64) -> Conflict {
 
 /// Pre-plan all work. Reparse points, conflicts and files are classified before any mutation.
 pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice: ConflictChoice) -> Result<TransferPlan, String> {
+    plan_with(sources, destination, mode, |_| Ok(choice))
+}
+
+/// Plan with a per-conflict resolver. The resolver runs before destination reservation and may
+/// return an error (for example `"cancelled"`) to abort the whole plan without mutating files.
+pub fn plan_with<F>(sources: &[PathBuf], destination: &Path, mode: TransferMode, mut resolve: F) -> Result<TransferPlan, String>
+where
+    F: FnMut(&Conflict) -> Result<ConflictChoice, String>,
+{
     if sources.is_empty() {
         return Err("Nothing was selected".into());
     }
@@ -340,7 +349,7 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
             return Err("A folder cannot be copied or moved into itself".into());
         }
         let same_vol = mode == TransferMode::Move && same_volume(source, destination);
-        add_source(&mut p, source, destination, mode, choice, &mut reserved, same_vol)?;
+        add_source(&mut p, source, destination, mode, &mut reserved, same_vol, &mut resolve)?;
     }
     // Large files first; small files are interleaved across destination parents.
     let mut large = Vec::new();
@@ -374,14 +383,32 @@ pub fn plan(sources: &[PathBuf], destination: &Path, mode: TransferMode, choice:
     Ok(p)
 }
 
-fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, choice: ConflictChoice, reserved: &mut HashSet<PathBuf>, same_vol: bool) -> Result<(), String> {
+fn add_source<F>(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: TransferMode, reserved: &mut HashSet<PathBuf>, same_vol: bool, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&Conflict) -> Result<ConflictChoice, String>,
+{
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("Cannot inspect {}: {e}", src.display()))?;
     let Some(name) = src.file_name() else { return Err("The item has no name".into()) };
     let original_dst = dst_parent.join(name);
     let existing_dst = std::fs::symlink_metadata(&original_dst).ok();
+    if src == original_dst && mode == TransferMode::Move {
+        p.skipped.push(src.to_path_buf());
+        return Ok(());
+    }
     if is_reparse(&meta) {
         let target = if existing_dst.is_some() {
-            p.conflicts.push(conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() }));
+            let entry = conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() });
+            p.conflicts.push(entry.clone());
+            let choice = resolve(&entry)?;
+            if src == original_dst {
+                if choice == ConflictChoice::Skip {
+                    p.skipped.push(src.to_path_buf());
+                    return Ok(());
+                }
+                if choice == ConflictChoice::Replace {
+                    return Err("Replacing a reparse point with itself is not supported".into());
+                }
+            }
             match choice {
                 ConflictChoice::Skip => {
                     p.skipped.push(src.to_path_buf());
@@ -403,17 +430,11 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
         p.fallback_pairs.push((src.to_path_buf(), target));
         return Ok(());
     }
-    if src == original_dst {
-        if mode == TransferMode::Move {
-            p.skipped.push(src.to_path_buf());
-            return Ok(());
-        }
-        if choice != ConflictChoice::KeepBoth {
-            return Err("An item cannot be copied or moved onto itself".into());
-        }
-    }
     let (dst, replace) = if let Some(dst_meta) = existing_dst {
         if is_reparse(&dst_meta) {
+            let entry = conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() });
+            p.conflicts.push(entry.clone());
+            let choice = resolve(&entry)?;
             let target = match choice {
                 ConflictChoice::Skip => {
                     p.skipped.push(src.to_path_buf());
@@ -432,7 +453,12 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
             p.fallback_pairs.push((src.to_path_buf(), target));
             return Ok(());
         }
-        p.conflicts.push(conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() }));
+        let entry = conflict_entry(src, &original_dst, if meta.is_dir() { 0 } else { meta.len() });
+        p.conflicts.push(entry.clone());
+        let choice = resolve(&entry)?;
+        if src == original_dst && mode == TransferMode::Copy && choice == ConflictChoice::Replace {
+            return Err("An item cannot be copied onto itself".into());
+        }
         match choice {
             ConflictChoice::Skip => {
                 p.skipped.push(src.to_path_buf());
@@ -473,7 +499,7 @@ fn add_source(p: &mut TransferPlan, src: &Path, dst_parent: &Path, mode: Transfe
         }
         entries.sort();
         for entry in entries {
-            add_source(p, &entry, &dst, mode, choice, reserved, same_vol)?;
+            add_source(p, &entry, &dst, mode, reserved, same_vol, resolve)?;
         }
     } else {
         let sv = mode == TransferMode::Move && same_vol;

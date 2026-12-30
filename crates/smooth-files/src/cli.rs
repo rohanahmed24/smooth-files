@@ -36,7 +36,7 @@ pub enum Cli {
 
 pub fn usage() -> &'static str {
     "Smooth Files — standalone companion file explorer for Smooth\n\n\
-     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --background [folder]\n  smooth-files.exe --quit\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette]\n\n\
+     USAGE:\n  smooth-files.exe [folder]\n  smooth-files.exe --background [folder]\n  smooth-files.exe --quit\n  smooth-files.exe --render <out.png> [--theme dark|light|hc] [--lang en|de|ru|bn] [--scale 1.5] [--glass] [--narrow] [--menu item|canvas] [--preview tabs|split|palette|transfer-card|conflict-sheet]\n\n\
      With no folder, Home opens. A folder may be an absolute native path, a UNC path, or a file:/// URI.\n\
      Exit codes: 0 ok, 1 runtime error, 2 invalid arguments."
 }
@@ -216,6 +216,8 @@ fn parse_render(args: &[OsString]) -> Result<RenderArgs, String> {
                     "tabs" => WorkspacePreview::Tabs,
                     "split" => WorkspacePreview::Split,
                     "palette" => WorkspacePreview::Palette,
+                    "transfer-card" => WorkspacePreview::TransferCard,
+                    "conflict-sheet" => WorkspacePreview::ConflictSheet,
                     _ => return Err(format!("Unsupported workspace preview: {v}")),
                 });
             }

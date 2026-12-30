@@ -15,10 +15,60 @@ pub struct TransferRequest {
     pub destination: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictAnswer {
+    pub choice: ConflictChoice,
+    pub apply_to_all: bool,
+    pub cancel: bool,
+}
+
+/// Non-interactive dispatch used by tests that do not present conflicts.
+#[cfg(test)]
+pub fn dispatch(request: TransferRequest, control: Arc<TransferControl>, progress: Option<ProgressFn>, on_planned: impl FnOnce(Vec<Conflict>)) -> Result<TransferReceipt, String> {
+    dispatch_interactive(request, control, progress, on_planned, |_| Ok(ConflictAnswer { choice: ConflictChoice::KeepBoth, apply_to_all: false, cancel: false }))
+}
+
 /// Plan and execute through `files-platform::fastcopy`, then route only the
 /// receipt's unresolved/reparse/UAC items through the existing shell worker.
-pub fn dispatch(request: TransferRequest, control: Arc<TransferControl>, progress: Option<ProgressFn>, on_planned: impl FnOnce(Vec<Conflict>)) -> Result<TransferReceipt, String> {
-    let plan = fastcopy::plan(&request.sources, &request.destination, request.mode, ConflictChoice::KeepBoth)?;
+/// A per-conflict resolver runs during planning, before destination reservation or any mutation.
+pub fn dispatch_interactive<F>(
+    request: TransferRequest,
+    control: Arc<TransferControl>,
+    progress: Option<ProgressFn>,
+    on_planned: impl FnOnce(Vec<Conflict>),
+    mut ask: F,
+) -> Result<TransferReceipt, String>
+where
+    F: FnMut(&Conflict) -> Result<ConflictAnswer, String>,
+{
+    let mut applied: Option<ConflictChoice> = None;
+    let plan = fastcopy::plan_with(&request.sources, &request.destination, request.mode, |conflict| {
+        if let Some(choice) = applied {
+            if control.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            return Ok(choice);
+        }
+        let answer = ask(conflict)?;
+        if answer.cancel {
+            return Err("cancelled".into());
+        }
+        if answer.apply_to_all {
+            applied = Some(answer.choice);
+        }
+        Ok(answer.choice)
+    })?;
+    if control.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    // A shell-fallback copy/move targets the original source basename inside the destination
+    // folder. If a conflict decision chose a renamed sibling (Keep Both on a reparse/mismatch
+    // item), fail before any mutation rather than asking the shell to overwrite the original.
+    for (src, dst) in &plan.fallback_pairs {
+        if src.file_name() != dst.file_name() {
+            return Err("Keep Both is not supported for this item".into());
+        }
+    }
     on_planned(plan.conflicts.clone());
     let mut receipt = fastcopy::execute(&plan, &TransferOptions { verify: VerifyMode::Off, threads: None, progress, control: control.clone(), ..Default::default() })?;
     if !receipt.shell_fallback.is_empty() {
@@ -179,5 +229,269 @@ mod tests {
         assert!(progress_at.is_some(), "missing TransferProgress");
         assert!(done_at.is_some(), "missing TransferDone");
         assert!(started_at < progress_at && progress_at < done_at);
+    }
+
+    fn write_file(path: &PathBuf, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    fn conflict_setup() -> (Temp, PathBuf, PathBuf, Vec<PathBuf>) {
+        let t = temp();
+        let dest = t.0.join("dest");
+        let src = t.0.join("src");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        let mut sources = Vec::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let s = src.join(name);
+            write_file(&s, format!("new-{name}").as_bytes());
+            write_file(&dest.join(name), format!("old-{name}").as_bytes());
+            sources.push(s);
+        }
+        (t, dest, src, sources)
+    }
+
+    #[test]
+    fn interactive_conflicts_apply_distinct_choices() {
+        let (_t, dest, _src, sources) = conflict_setup();
+        let control = Arc::new(TransferControl::new());
+        let request = TransferRequest { mode: TransferMode::Copy, sources: sources.clone(), destination: dest.clone() };
+        let mut asked = Vec::new();
+        let mut planned = Vec::new();
+        let receipt = dispatch_interactive(
+            request,
+            control,
+            None,
+            |c| planned.extend(c),
+            |conflict| {
+                let name = conflict.src.file_name().unwrap().to_string_lossy().into_owned();
+                asked.push(name.clone());
+                let choice = match name.as_str() {
+                    "a.txt" => ConflictChoice::Replace,
+                    "b.txt" => ConflictChoice::KeepBoth,
+                    "c.txt" => ConflictChoice::Skip,
+                    other => return Err(format!("unexpected conflict {other}")),
+                };
+                Ok(ConflictAnswer { choice, apply_to_all: false, cancel: false })
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(planned.len(), 3);
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new-a.txt");
+        assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"old-b.txt");
+        assert_eq!(std::fs::read(dest.join("b (2).txt")).unwrap(), b"new-b.txt");
+        assert_eq!(std::fs::read(dest.join("c.txt")).unwrap(), b"old-c.txt");
+        assert!(sources.iter().all(|s| s.exists()), "copy must keep sources");
+        assert_eq!(receipt.created.len(), 2);
+        assert!(receipt.skipped.contains(&sources[2]));
+        assert!(receipt.created.iter().any(|(_, d)| d.ends_with("b (2).txt")));
+    }
+
+    #[test]
+    fn sticky_choice_prompts_once_for_replace_keep_both_and_skip() {
+        for choice in [ConflictChoice::Replace, ConflictChoice::KeepBoth, ConflictChoice::Skip] {
+            let t = temp();
+            let dest = t.0.join("dest");
+            let src = t.0.join("src");
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::create_dir(&src).unwrap();
+            let mut sources = Vec::new();
+            for name in ["one.txt", "two.txt"] {
+                let s = src.join(name);
+                write_file(&s, format!("new-{name}").as_bytes());
+                write_file(&dest.join(name), format!("old-{name}").as_bytes());
+                sources.push(s);
+            }
+            let control = Arc::new(TransferControl::new());
+            let request = TransferRequest { mode: TransferMode::Copy, sources, destination: dest.clone() };
+            let mut prompts = 0usize;
+            let mut planned = Vec::new();
+            let receipt = dispatch_interactive(
+                request,
+                control,
+                None,
+                |c| planned.extend(c),
+                |_conflict| {
+                    prompts += 1;
+                    Ok(ConflictAnswer { choice, apply_to_all: true, cancel: false })
+                },
+            )
+            .unwrap();
+            assert_eq!(prompts, 1, "apply_to_all must suppress later prompts for {choice:?}");
+            assert_eq!(planned.len(), 2);
+            match choice {
+                ConflictChoice::Replace => {
+                    assert_eq!(std::fs::read(dest.join("one.txt")).unwrap(), b"new-one.txt");
+                    assert_eq!(std::fs::read(dest.join("two.txt")).unwrap(), b"new-two.txt");
+                    assert_eq!(receipt.created.len(), 2);
+                }
+                ConflictChoice::KeepBoth => {
+                    assert_eq!(std::fs::read(dest.join("one.txt")).unwrap(), b"old-one.txt");
+                    assert_eq!(std::fs::read(dest.join("one (2).txt")).unwrap(), b"new-one.txt");
+                    assert_eq!(std::fs::read(dest.join("two (2).txt")).unwrap(), b"new-two.txt");
+                    assert_eq!(receipt.created.len(), 2);
+                }
+                ConflictChoice::Skip => {
+                    assert_eq!(std::fs::read(dest.join("one.txt")).unwrap(), b"old-one.txt");
+                    assert_eq!(std::fs::read(dest.join("two.txt")).unwrap(), b"old-two.txt");
+                    assert_eq!(receipt.skipped.len(), 2);
+                    assert!(receipt.created.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_later_conflict_leaves_all_planned_destinations_untouched() {
+        let (_t, dest, _src, sources) = conflict_setup();
+        let control = Arc::new(TransferControl::new());
+        let request = TransferRequest { mode: TransferMode::Copy, sources: sources.clone(), destination: dest.clone() };
+        let mut asked = Vec::new();
+        let mut planned = Vec::new();
+        let result = dispatch_interactive(
+            request,
+            control,
+            None,
+            |c| planned.extend(c),
+            |conflict| {
+                let name = conflict.src.file_name().unwrap().to_string_lossy().into_owned();
+                asked.push(name.clone());
+                if name == "a.txt" {
+                    Ok(ConflictAnswer { choice: ConflictChoice::Replace, apply_to_all: false, cancel: false })
+                } else {
+                    Ok(ConflictAnswer { choice: ConflictChoice::Skip, apply_to_all: false, cancel: true })
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(asked, ["a.txt", "b.txt"]);
+        assert!(planned.is_empty());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), format!("old-{name}").as_bytes());
+        }
+        assert!(sources.iter().all(|s| s.exists()));
+    }
+
+    #[test]
+    fn same_path_copy_and_move_semantics_are_safe() {
+        for choice in [ConflictChoice::Skip, ConflictChoice::KeepBoth, ConflictChoice::Replace] {
+            let t = temp();
+            let dir = t.0.clone();
+            let src = dir.join("self.txt");
+            write_file(&src, b"same");
+            let control = Arc::new(TransferControl::new());
+            let request = TransferRequest { mode: TransferMode::Copy, sources: vec![src.clone()], destination: dir.clone() };
+            let mut prompts = 0;
+            let result = dispatch_interactive(
+                request,
+                control,
+                None,
+                |_| {},
+                |_| {
+                    prompts += 1;
+                    Ok(ConflictAnswer { choice, apply_to_all: false, cancel: false })
+                },
+            );
+            assert_eq!(prompts, 1);
+            match choice {
+                ConflictChoice::Skip => {
+                    let receipt = result.unwrap();
+                    assert_eq!(receipt.skipped, vec![src.clone()]);
+                    assert!(receipt.created.is_empty());
+                    assert_eq!(std::fs::read(&src).unwrap(), b"same");
+                }
+                ConflictChoice::KeepBoth => {
+                    let receipt = result.unwrap();
+                    assert!(!receipt.created.is_empty());
+                    assert_eq!(std::fs::read(&src).unwrap(), b"same");
+                    assert_eq!(std::fs::read(dir.join("self (2).txt")).unwrap(), b"same");
+                }
+                ConflictChoice::Replace => {
+                    assert_eq!(result.unwrap_err(), "An item cannot be copied onto itself");
+                    assert_eq!(std::fs::read(&src).unwrap(), b"same");
+                }
+            }
+        }
+        let t = temp();
+        let src = t.0.join("move.txt");
+        write_file(&src, b"move");
+        let control = Arc::new(TransferControl::new());
+        let request = TransferRequest { mode: TransferMode::Move, sources: vec![src.clone()], destination: t.0.clone() };
+        let receipt = dispatch_interactive(request, control, None, |_| {}, |_| Err("must not prompt".into())).unwrap();
+        assert_eq!(receipt.skipped, vec![src.clone()]);
+        assert_eq!(std::fs::read(&src).unwrap(), b"move");
+    }
+
+    #[test]
+    fn duplicate_source_basenames_reserve_distinct_keep_both_names() {
+        let t = temp();
+        let dest = t.0.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        write_file(&dest.join("dup.txt"), b"old");
+        let s1 = t.0.join("s1").join("dup.txt");
+        let s2 = t.0.join("s2").join("dup.txt");
+        write_file(&s1, b"one");
+        write_file(&s2, b"two");
+        let control = Arc::new(TransferControl::new());
+        let request = TransferRequest { mode: TransferMode::Copy, sources: vec![s1, s2], destination: dest.clone() };
+        let mut prompts = 0;
+        let receipt = dispatch_interactive(
+            request,
+            control,
+            None,
+            |_| {},
+            |_| {
+                prompts += 1;
+                Ok(ConflictAnswer { choice: ConflictChoice::KeepBoth, apply_to_all: false, cancel: false })
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 2);
+        assert_eq!(std::fs::read(dest.join("dup.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dest.join("dup (2).txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dest.join("dup (3).txt")).unwrap(), b"two");
+        assert_eq!(receipt.created.len(), 2);
+    }
+
+    #[test]
+    fn dropped_conflict_reply_channel_cancels_worker() {
+        let t = temp();
+        let dest = t.0.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let src = t.0.join("reply.txt");
+        write_file(&src, b"new");
+        write_file(&dest.join("reply.txt"), b"old");
+        let control = Arc::new(TransferControl::new());
+        let request = TransferRequest { mode: TransferMode::Copy, sources: vec![src.clone()], destination: dest.clone() };
+        let conflict_seen = Arc::new(Mutex::new(false));
+        let done: Arc<Mutex<Option<std::result::Result<fastcopy::TransferReceipt, String>>>> = Arc::new(Mutex::new(None));
+        let c_seen = conflict_seen.clone();
+        let d_done = done.clone();
+        let src_for_event = src.clone();
+        crate::jobs::run_transfer(99, request, control, move |msg| match msg {
+            crate::jobs::Msg::TransferConflict { id, conflict, src_modified, dst_modified, reply } => {
+                assert_eq!(id, 99);
+                assert_eq!(conflict.src, src_for_event);
+                assert!(src_modified.is_some() && dst_modified.is_some());
+                *c_seen.lock().unwrap() = true;
+                drop(reply);
+            }
+            crate::jobs::Msg::TransferDone { id, result } => {
+                assert_eq!(id, 99);
+                *d_done.lock().unwrap() = Some(result);
+            }
+            _ => {}
+        });
+        assert!(*conflict_seen.lock().unwrap(), "worker must request a conflict decision");
+        match done.lock().unwrap().take().expect("missing TransferDone") {
+            Err(err) => assert_eq!(err, "cancelled"),
+            Ok(_) => panic!("dropping the reply channel must cancel, not continue"),
+        }
+        assert_eq!(std::fs::read(dest.join("reply.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
     }
 }

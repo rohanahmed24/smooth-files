@@ -52,6 +52,7 @@ pub enum FilesEvent {
     Wheel(i32),
     Key(u16, bool),
     Char(char),
+    Timer,
     ClipboardChanged,
     BackgroundHotkey,
     BackgroundQuit,
@@ -148,6 +149,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 } else {
                     DefWindowProcW(h, m, w, l)
                 }
+            }
+            WM_TIMER => {
+                push(h, FilesEvent::Timer);
+                LRESULT(0)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -474,6 +479,10 @@ impl FilesWindow {
     }
     pub(crate) fn arm_pending_edit(&mut self, path: PathBuf) {
         self.pending_edit = Some(path);
+    }
+
+    pub(crate) fn view(&self) -> &FilesView {
+        &self.view
     }
 
     pub(crate) fn view_mut(&mut self) -> &mut FilesView {

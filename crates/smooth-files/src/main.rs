@@ -12,6 +12,7 @@ mod jobs;
 mod render;
 mod state;
 mod transfer;
+mod transfer_ui;
 mod ui;
 mod win;
 

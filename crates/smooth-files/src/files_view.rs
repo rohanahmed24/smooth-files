@@ -1,5 +1,6 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
 use crate::context_menu::{self, MenuEntry, MenuKind, MenuLayout};
+use crate::transfer_ui::{CardAction, ConflictDecision, ConflictOutcome, TransferUi};
 use crate::ui::g;
 use smooth_compose::painter::Shared;
 use smooth_compose::{Align, Painter, TextStyle};
@@ -82,6 +83,8 @@ pub enum WorkspacePreview {
     Tabs,
     Split,
     Palette,
+    TransferCard,
+    ConflictSheet,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +146,11 @@ pub enum Outcome {
     Rename { source: PathBuf, name: String },
     NewFolder { folder: PathBuf, base: String },
     Delete { paths: Vec<PathBuf>, permanent: bool },
+    ConflictsResolve(ConflictDecision),
+    TransferPause,
+    TransferResume,
+    TransferCancel,
+    TransferDismiss,
 }
 
 struct Request {
@@ -302,6 +310,8 @@ pub struct FilesView {
     palette: Option<PaletteState>,
     split_entries: Vec<Entry>,
     split_path: PathBuf,
+    transfer: TransferUi,
+    swallow_char: bool,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -361,6 +371,8 @@ impl FilesView {
             clipboard_owner: 0,
             viewport: std::cell::Cell::new((1000.0, 680.0)),
             clipboard_has_files: false,
+            transfer: TransferUi::default(),
+            swallow_char: false,
         }
     }
 
@@ -409,7 +421,10 @@ impl FilesView {
 
     /// Cancel inline edit and delete confirmation (focus loss, view teardown, navigation).
     pub fn focus_lost(&mut self) -> bool {
-        self.editor.take().is_some() | self.confirm_delete.take().is_some() | self.menu.take().is_some()
+        let (w, h) = self.viewport.get();
+        let transfer_changed = self.transfer.set_card_hover(w, h, None);
+        self.swallow_char = false;
+        transfer_changed | self.editor.take().is_some() | self.confirm_delete.take().is_some() | self.menu.take().is_some()
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
@@ -456,8 +471,24 @@ impl FilesView {
         true
     }
 
+    /// Clear pointer hover when the cursor leaves the client area.
+    pub fn hover_left(&mut self) -> bool {
+        let (w, h) = self.viewport.get();
+        let card_changed = self.transfer.set_card_hover(w, h, None);
+        let list_changed = self.hover.take().is_some();
+        card_changed | list_changed
+    }
+
     /// Tracks pointer position for hover fills; returns true when the position changed.
     pub fn hover_at(&mut self, x: f32, y: f32) -> bool {
+        let (vw, vh) = self.viewport.get();
+        if self.transfer.sheet.is_some() {
+            let mut changed = self.transfer.set_card_hover(vw, vh, None);
+            if self.hover.take().is_some() {
+                changed = true;
+            }
+            return changed;
+        }
         let next = Some((x, y));
         let changed = self.hover != next;
         if changed {
@@ -472,7 +503,8 @@ impl FilesView {
                 }
             }
         }
-        changed || focus_changed
+        let card_changed = self.transfer.set_card_hover(vw, vh, next);
+        changed || focus_changed || card_changed
     }
 
     /// Deterministic fixture for tests and the render harness; never reads the real filesystem.
@@ -540,6 +572,95 @@ impl FilesView {
                 }
                 self.refresh_palette();
             }
+            WorkspacePreview::TransferCard => {
+                self.transfer = TransferUi::default();
+                self.transfer.now_ms = 5_000;
+                self.transfer.card = Some(crate::transfer_ui::preview_card());
+            }
+            WorkspacePreview::ConflictSheet => {
+                self.transfer = crate::transfer_ui::preview_ui_conflict();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+            }
+        }
+    }
+
+    pub fn transfer_begin(&mut self, kind: crate::transfer_ui::TransferKind, from: String, to: String, now_ms: u64) {
+        self.transfer.begin(kind, from, to, now_ms);
+        self.menu = None;
+        self.properties = None;
+        self.confirm_delete = None;
+        self.palette = None;
+        self.swallow_char = false;
+    }
+
+    pub fn transfer_progress(&mut self, progress: &smooth_platform::fastcopy::TransferProgress, now_ms: u64) {
+        self.transfer.now_ms = now_ms;
+        if let Some(card) = self.transfer.card_mut() {
+            card.observe(progress, now_ms);
+        }
+    }
+
+    pub fn transfer_clear(&mut self) {
+        self.transfer.card = None;
+        self.transfer.sheet = None;
+    }
+
+    pub fn transfer_finish_ok(&mut self, receipt: &smooth_platform::fastcopy::TransferReceipt, now_ms: u64) {
+        self.transfer.close_conflict();
+        self.transfer.now_ms = now_ms;
+        if let Some(card) = self.transfer.card.as_mut() {
+            card.finish_ok(receipt, now_ms);
+        }
+    }
+
+    pub fn transfer_finish_err(&mut self, error: &str, now_ms: u64) {
+        self.transfer.close_conflict();
+        self.transfer.now_ms = now_ms;
+        if let Some(card) = self.transfer.card.as_mut() {
+            card.finish_err(error, now_ms);
+        }
+    }
+
+    pub fn transfer_open_conflict(&mut self, conflict: smooth_platform::fastcopy::Conflict, src_modified: Option<i64>, dst_modified: Option<i64>, now_ms: u64) {
+        self.transfer.now_ms = now_ms;
+        self.transfer.open_conflict(conflict, src_modified, dst_modified);
+        self.menu = None;
+        self.properties = None;
+        self.confirm_delete = None;
+        self.palette = None;
+        self.swallow_char = false;
+    }
+
+    pub fn transfer_close_conflict(&mut self) {
+        self.transfer.close_conflict();
+    }
+
+    pub fn transfer_tick(&mut self, now_ms: u64) -> bool {
+        self.transfer.tick(now_ms)
+    }
+
+    pub fn transfer_timer_needed(&self) -> bool {
+        self.transfer
+            .card
+            .as_ref()
+            .is_some_and(|c| matches!(c.phase, crate::transfer_ui::TransferPhase::Scanning | crate::transfer_ui::TransferPhase::Completed | crate::transfer_ui::TransferPhase::Cancelled))
+    }
+
+    fn conflict_outcome(&mut self, outcome: ConflictOutcome, swallow_char: bool) -> Outcome {
+        match outcome {
+            ConflictOutcome::None => Outcome::None,
+            ConflictOutcome::Changed => Outcome::Changed,
+            ConflictOutcome::Decide(decision) => {
+                self.transfer.close_conflict();
+                if swallow_char {
+                    self.swallow_char = true;
+                }
+                Outcome::ConflictsResolve(decision)
+            }
         }
     }
 
@@ -598,6 +719,9 @@ impl FilesView {
     }
 
     pub fn uia_select(&mut self, path: &Path, mode: smooth_core::files::browse::SelectionMode) -> Outcome {
+        if self.transfer.sheet.is_some() {
+            return Outcome::None;
+        }
         if self.browser.select_path(path, mode) {
             self.focus_visible = true;
             Outcome::Changed
@@ -607,6 +731,9 @@ impl FilesView {
     }
 
     pub fn uia_focus(&mut self, path: &Path) -> Outcome {
+        if self.transfer.sheet.is_some() {
+            return Outcome::None;
+        }
         if self.browser.focus_path(path) {
             self.focus_visible = true;
             Outcome::Changed
@@ -616,6 +743,9 @@ impl FilesView {
     }
 
     pub fn uia_invoke(&mut self, path: &Path) -> Outcome {
+        if self.transfer.sheet.is_some() {
+            return Outcome::None;
+        }
         let Some(position) = self.browser.visible_indices().iter().position(|&i| self.browser.entries()[i].path.as_path() == path) else {
             return Outcome::None;
         };
@@ -963,6 +1093,24 @@ impl FilesView {
     /// Pointer press. `right` is the secondary button; `ctrl`/`shift` are keyboard modifiers.
     pub fn press(&mut self, pointer: Pointer, shared: &Shared) -> Outcome {
         let Pointer { x, y, w, h, right, ctrl, shift } = pointer;
+        if self.transfer.sheet.is_some() {
+            let outcome = self.transfer.click_conflict(x, y, w, h);
+            return self.conflict_outcome(outcome, false);
+        }
+        if self.transfer.card.is_some() {
+            if right && self.transfer.card_contains(w, h, x, y) {
+                return Outcome::None;
+            }
+            match self.transfer.click_card(x, y, w, h, self.transfer.now_ms) {
+                CardAction::None => {}
+                CardAction::Consumed => return Outcome::None,
+                CardAction::ChangedCollapsed(_) => return Outcome::Changed,
+                CardAction::Dismiss => return Outcome::TransferDismiss,
+                CardAction::Pause => return Outcome::TransferPause,
+                CardAction::Resume => return Outcome::TransferResume,
+                CardAction::Cancel => return Outcome::TransferCancel,
+            }
+        }
         if self.palette.is_some() {
             let card = Self::palette_card_rect(w, h, self.palette.as_ref().map(|p| p.matches.len()).unwrap_or(1));
             if !card.contains(x, y) {
@@ -1038,6 +1186,9 @@ impl FilesView {
     }
 
     pub fn double_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> Outcome {
+        if self.transfer.sheet.is_some() || self.transfer.card_contains(w, h, x, y) {
+            return Outcome::None;
+        }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() || self.body() != Body::Rows {
             return Outcome::None;
         }
@@ -1414,6 +1565,9 @@ impl FilesView {
     }
 
     pub fn wheel(&mut self, delta: i32, h: f32) -> Outcome {
+        if self.transfer.sheet.is_some() {
+            return Outcome::None;
+        }
         if self.properties.is_some() || self.menu.is_some() || self.editor.is_some() || self.confirm_delete.is_some() {
             return Outcome::None;
         }
@@ -1619,6 +1773,10 @@ impl FilesView {
     }
 
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, rows: usize) -> Outcome {
+        if self.transfer.sheet.is_some() {
+            let outcome = self.transfer.key_conflict(vk, shift);
+            return self.conflict_outcome(outcome, matches!(vk, 0x0D | 0x20));
+        }
         if self.palette.is_some() {
             return self.key_palette(vk, ctrl, shift, alt);
         }
@@ -1896,7 +2054,11 @@ impl FilesView {
     }
 
     pub fn char_input(&mut self, c: char) -> Outcome {
-        if c.is_control() {
+        if self.swallow_char {
+            self.swallow_char = false;
+            return Outcome::None;
+        }
+        if self.transfer.sheet.is_some() || c.is_control() {
             return Outcome::None;
         }
         if self.palette.is_some() {
@@ -2320,6 +2482,12 @@ impl FilesView {
         }
         if self.palette.is_some() {
             self.paint_palette(p, w, h, pal, &skin);
+        }
+        if let Some(card) = &self.transfer.card {
+            crate::transfer_ui::paint_card(p, card, w, h, pal, self.high_contrast, self.transfer.now_ms);
+        }
+        if let Some(sheet) = &self.transfer.sheet {
+            crate::transfer_ui::paint_conflict_sheet(p, sheet, w, h, pal, self.high_contrast);
         }
     }
 

@@ -38,6 +38,7 @@ pub enum Msg {
     Places { window: u64, places: Vec<folder::Place> },
     Op(fileops::OpDone),
     TransferStarted { id: u64, conflicts: Vec<smooth_platform::fastcopy::Conflict> },
+    TransferConflict { id: u64, conflict: smooth_platform::fastcopy::Conflict, src_modified: Option<i64>, dst_modified: Option<i64>, reply: Sender<crate::transfer::ConflictAnswer> },
     TransferProgress { id: u64, progress: smooth_platform::fastcopy::TransferProgress },
     TransferDone { id: u64, result: Result<smooth_platform::fastcopy::TransferReceipt, String> },
 }
@@ -68,6 +69,11 @@ pub fn files_op(link: &Link, id: u64, op: fileops::FileOp) -> Result<(), String>
     fileops::submit(id, op, move |done| post(done))
 }
 
+fn modified_secs(path: &std::path::Path) -> Option<i64> {
+    let t = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
+}
+
 pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate::transfer::TransferRequest, control: Arc<smooth_platform::fastcopy::TransferControl>, emit: E) {
     let emit = Arc::new(emit);
     let progress_emit = emit.clone();
@@ -75,9 +81,33 @@ pub fn run_transfer<E: Fn(Msg) + Send + Sync + 'static>(id: u64, request: crate:
         progress_emit(Msg::TransferProgress { id, progress: p });
     });
     let planned_emit = emit.clone();
-    let done = crate::transfer::dispatch(request, control, Some(progress), |conflicts| {
-        planned_emit(Msg::TransferStarted { id, conflicts });
-    });
+    let conflict_emit = emit.clone();
+    let conflict_control = control.clone();
+    let done = crate::transfer::dispatch_interactive(
+        request,
+        control,
+        Some(progress),
+        |conflicts| {
+            planned_emit(Msg::TransferStarted { id, conflicts });
+        },
+        move |conflict| {
+            if conflict_control.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            conflict_emit(Msg::TransferConflict { id, conflict: conflict.clone(), src_modified: modified_secs(&conflict.src), dst_modified: modified_secs(&conflict.dst), reply: tx });
+            loop {
+                if conflict_control.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                    Ok(answer) => return Ok(answer),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("cancelled".into()),
+                }
+            }
+        },
+    );
     emit(Msg::TransferDone { id, result: done });
 }
 

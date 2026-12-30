@@ -4,14 +4,18 @@ use crate::files_view::Outcome;
 use crate::files_window::{FilesEvent as E, FilesWindow, PointerButton};
 use crate::jobs::{Link, Msg};
 use crate::state::State;
+use crate::transfer::ConflictAnswer;
+use crate::transfer_ui::TransferKind;
 use smooth_compose::gfx::Gfx;
 use smooth_platform::{clipboard, fastcopy, fileops, util};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 use windows::core::*;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -36,10 +40,30 @@ pub struct Host {
     transfer_error: Option<String>,
     #[allow(dead_code)]
     transfer_control: Option<Arc<fastcopy::TransferControl>>,
+    transfer_pending: Option<Sender<ConflictAnswer>>,
+    transfer_timer: bool,
+    files_hidden: bool,
+    clock: Instant,
     quitting: bool,
     background: bool,
     daemon_hwnd: isize,
     daemon_hook: Option<HHOOK>,
+}
+
+const TRANSFER_TIMER_ID: usize = 0x5346;
+const TRANSFER_TIMER_MS: u32 = 100;
+
+fn cursor_outside_client(hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return false;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    pt.x < rc.left || pt.y < rc.top || pt.x >= rc.right || pt.y >= rc.bottom
 }
 
 pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
@@ -68,6 +92,10 @@ pub fn run_mode(folder: PathBuf, background: bool) -> Result<()> {
         transfer_receipt: None,
         transfer_error: None,
         transfer_control: None,
+        transfer_pending: None,
+        transfer_timer: false,
+        files_hidden: false,
+        clock: Instant::now(),
         quitting: false,
         background,
         daemon_hwnd: 0,
@@ -121,10 +149,61 @@ impl Host {
     fn background_hotkey(&mut self) {
         if let Some(w) = self.files.as_mut() {
             w.present();
+        }
+        self.files_hidden = false;
+        self.sync_transfer_timer();
+        let now = self.now_ms();
+        let changed = self.files.as_mut().is_some_and(|w| w.view_mut().transfer_tick(now));
+        if changed {
+            if let Some(w) = self.files.as_mut() {
+                let _ = w.repaint(&self.st);
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    fn sync_transfer_timer(&mut self) {
+        let want = !self.files_hidden && self.files.as_ref().is_some_and(|w| w.view().transfer_timer_needed());
+        if want == self.transfer_timer {
             return;
         }
+        if let Some(w) = self.files.as_ref() {
+            let hwnd = util::hwnd(w.hwnd());
+            unsafe {
+                if want {
+                    let _ = SetTimer(Some(hwnd), TRANSFER_TIMER_ID, TRANSFER_TIMER_MS, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TRANSFER_TIMER_ID);
+                }
+            }
+        }
+        self.transfer_timer = want;
+    }
+
+    fn stop_transfer_timer(&mut self) {
+        if self.transfer_timer {
+            if let Some(w) = self.files.as_ref() {
+                let hwnd = util::hwnd(w.hwnd());
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TRANSFER_TIMER_ID);
+                }
+            }
+            self.transfer_timer = false;
+        }
+    }
+
+    fn cancel_pending_conflict(&mut self) {
+        if let Some(reply) = self.transfer_pending.take() {
+            let _ = reply.send(ConflictAnswer { choice: fastcopy::ConflictChoice::Skip, apply_to_all: false, cancel: true });
+        }
+        if let Some(control) = &self.transfer_control {
+            control.cancel();
+        }
         if let Some(w) = self.files.as_mut() {
-            w.present();
+            w.view_mut().transfer_close_conflict();
         }
     }
 
@@ -183,6 +262,7 @@ impl Host {
                 Msg::TransferStarted { id, conflicts } => self.transfer_started(id, conflicts),
                 Msg::TransferProgress { id, progress } => self.transfer_progress(id, progress),
                 Msg::TransferDone { id, result } => self.transfer_done(id, result),
+                Msg::TransferConflict { id, conflict, src_modified, dst_modified, reply } => self.transfer_conflict(id, conflict, src_modified, dst_modified, reply),
             }
             if self.quitting {
                 break;
@@ -208,10 +288,19 @@ impl Host {
         match e {
             E::Close => {
                 if self.background {
+                    if self.transfer_pending.is_some() {
+                        self.cancel_pending_conflict();
+                    }
                     if let Some(w) = self.files.as_mut() {
                         w.hide();
                     }
+                    self.files_hidden = true;
+                    self.sync_transfer_timer();
                 } else {
+                    if self.transfer_pending.is_some() {
+                        self.cancel_pending_conflict();
+                    }
+                    self.stop_transfer_timer();
                     if let Some(mut w) = self.files.take() {
                         w.close();
                     }
@@ -219,6 +308,25 @@ impl Host {
                     util::give_back();
                     self.quitting = true;
                 }
+            }
+            E::Timer => {
+                let mut repaint = false;
+                if let Some(w) = self.files.as_mut() {
+                    let hwnd = util::hwnd(w.hwnd());
+                    if cursor_outside_client(hwnd) && w.view_mut().hover_left() {
+                        repaint = true;
+                    }
+                }
+                let now = self.now_ms();
+                if self.files.as_mut().is_some_and(|w| w.view_mut().transfer_tick(now)) {
+                    repaint = true;
+                }
+                if repaint {
+                    if let Some(w) = self.files.as_mut() {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
+                self.sync_transfer_timer();
             }
             E::Size(..) | E::Dpi(_) => {
                 if let Some(w) = self.files.as_mut() {
@@ -441,6 +549,37 @@ impl Host {
             Outcome::Delete { paths, permanent } => {
                 let _ = self.files_submit(fileops::FileOp::Delete { paths, permanent });
             }
+            Outcome::ConflictsResolve(decision) => {
+                if let Some(reply) = self.transfer_pending.take() {
+                    let _ = reply.send(ConflictAnswer { choice: decision.choice, apply_to_all: decision.apply_to_all, cancel: decision.cancel });
+                }
+                if decision.cancel {
+                    if let Some(control) = &self.transfer_control {
+                        control.cancel();
+                    }
+                }
+                if let Some(w) = self.files.as_mut() {
+                    w.view_mut().transfer_close_conflict();
+                }
+            }
+            Outcome::TransferPause => {
+                if let Some(control) = &self.transfer_control {
+                    control.pause();
+                }
+            }
+            Outcome::TransferResume => {
+                if let Some(control) = &self.transfer_control {
+                    control.resume();
+                }
+            }
+            Outcome::TransferCancel => {
+                if let Some(control) = &self.transfer_control {
+                    control.cancel();
+                }
+            }
+            Outcome::TransferDismiss => {
+                self.sync_transfer_timer();
+            }
         }
     }
 
@@ -508,13 +647,22 @@ impl Host {
         let control = Arc::new(fastcopy::TransferControl::new());
         self.transfer_id = id;
         self.transfer_control = Some(control.clone());
+        self.transfer_pending = None;
         self.transfer_progress = None;
         self.transfer_conflicts = Vec::new();
         self.transfer_receipt = None;
         self.transfer_error = None;
+        let kind = match &mode {
+            fastcopy::TransferMode::Copy => TransferKind::Copy,
+            fastcopy::TransferMode::Move => TransferKind::Move,
+        };
+        let from_label = sources.first().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "—".into());
+        let to_label = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| destination.display().to_string());
+        let now = self.now_ms();
         if let Some(w) = self.files.as_mut() {
             w.set_busy(true);
             w.view_mut().set_op_error(None);
+            w.view_mut().transfer_begin(kind, from_label, to_label, now);
         }
         let request = crate::transfer::TransferRequest { mode, sources, destination };
         if let Err(err) = crate::jobs::files_transfer(&self.link, id, request, control) {
@@ -524,11 +672,17 @@ impl Host {
             self.transfer_error = Some(err.clone());
             if let Some(w) = self.files.as_mut() {
                 w.set_busy(false);
+                w.view_mut().transfer_clear();
                 w.view_mut().set_op_error(Some(err));
                 let _ = w.repaint(&self.st);
             }
+            self.sync_transfer_timer();
             return None;
         }
+        if let Some(w) = self.files.as_mut() {
+            let _ = w.repaint(&self.st);
+        }
+        self.sync_transfer_timer();
         Some(id)
     }
 
@@ -543,18 +697,54 @@ impl Host {
         if id != self.transfer_id {
             return;
         }
+        let now = self.now_ms();
+        if let Some(w) = self.files.as_mut() {
+            if w.busy() && w.session() == self.files_op_window {
+                w.view_mut().transfer_progress(&progress, now);
+                let _ = w.repaint(&self.st);
+            }
+        }
         self.transfer_progress = Some(progress);
+        self.sync_transfer_timer();
+    }
+
+    fn transfer_conflict(&mut self, id: u64, conflict: fastcopy::Conflict, src_modified: Option<i64>, dst_modified: Option<i64>, reply: Sender<ConflictAnswer>) {
+        let valid = id == self.transfer_id && self.files.as_ref().is_some_and(|w| w.busy() && w.session() == self.files_op_window);
+        if !valid {
+            let _ = reply.send(ConflictAnswer { choice: fastcopy::ConflictChoice::Skip, apply_to_all: false, cancel: true });
+            return;
+        }
+        if let Some(old) = self.transfer_pending.take() {
+            let _ = old.send(ConflictAnswer { choice: fastcopy::ConflictChoice::Skip, apply_to_all: false, cancel: true });
+        }
+        self.transfer_pending = Some(reply);
+        let now = self.now_ms();
+        if let Some(w) = self.files.as_mut() {
+            w.view_mut().transfer_open_conflict(conflict, src_modified, dst_modified, now);
+            let _ = w.repaint(&self.st);
+        }
+        self.sync_transfer_timer();
     }
 
     fn transfer_done(&mut self, id: u64, result: std::result::Result<fastcopy::TransferReceipt, String>) {
+        if id != self.transfer_id {
+            return;
+        }
+        self.transfer_pending = None;
+        let now = self.now_ms();
         let Some(w) = self.files.as_mut() else { return };
         if !w.busy() || id != self.files_op_seq || w.session() != self.files_op_window {
+            w.view_mut().transfer_clear();
+            let _ = w.repaint(&self.st);
+            let _ = now;
             return;
         }
         w.set_busy(false);
+        w.view_mut().transfer_close_conflict();
         match result {
             Ok(receipt) => {
                 let fully_moved = receipt.skipped.is_empty();
+                w.view_mut().transfer_finish_ok(&receipt, now);
                 self.transfer_receipt = Some(receipt);
                 self.transfer_error = None;
                 self.transfer_control = None;
@@ -574,14 +764,21 @@ impl Host {
                 w.refresh();
             }
             Err(err) => {
+                w.view_mut().transfer_finish_err(&err, now);
+                let cancelled = err.eq_ignore_ascii_case("cancelled") || err.eq_ignore_ascii_case("canceled");
                 self.transfer_error = Some(err.clone());
                 self.transfer_control = None;
                 self.files_paste_seq = None;
-                w.view_mut().set_op_error(Some(err));
+                if cancelled {
+                    w.view_mut().set_op_error(None);
+                } else {
+                    w.view_mut().set_op_error(Some(err));
+                }
                 w.refresh();
             }
         }
         let _ = w.repaint(&self.st);
+        self.sync_transfer_timer();
     }
 
     fn files_op_done(&mut self, done: fileops::OpDone) {
