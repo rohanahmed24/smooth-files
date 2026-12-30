@@ -477,6 +477,12 @@ impl Host {
                         let _ = w.repaint(&self.st);
                     }
                 }
+                Msg::ThumbnailBatch { window, generation, results } => {
+                    let Some(w) = self.files.as_mut() else { continue };
+                    if w.on_thumbnail_batch(window, generation, results) {
+                        let _ = w.repaint(&self.st);
+                    }
+                }
                 Msg::Op(done, history) => self.files_op_done(done, history),
                 Msg::HistoryDone { id, result } => self.history_done(id, result),
                 Msg::TransferStarted { id, conflicts } => self.transfer_started(id, conflicts),

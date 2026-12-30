@@ -431,6 +431,8 @@ pub struct FilesWindow {
     busy: bool,
     split_active: Option<(u64, PathBuf)>,
     split_next: u64,
+    thumb_cancel: Arc<AtomicBool>,
+    thumb_inflight: bool,
 }
 
 /// Pure productivity policy for live host-backdrop glass: uncertain OS query or High Contrast is opaque.
@@ -716,7 +718,16 @@ impl FilesWindow {
         } else if self.view.active_request_folder().is_some_and(|f| f == folder) {
             let listed_ok = result.is_ok();
             let pending_matches = self.pending_edit.as_ref().is_some_and(|p| p.parent() == Some(folder.as_path()));
-            let _ = self.view.apply_listing(id, folder.clone(), result);
+            let accepted = self.view.apply_listing(id, folder.clone(), result);
+            if accepted {
+                let changed = self.view.note_thumbnail_folder(&folder);
+                // A refresh can replace/modify/delete images; drop decoded and negative entries.
+                if !changed {
+                    self.view.clear_thumbnails();
+                }
+                self.thumb_cancel.store(true, Ordering::Release);
+                self.thumb_cancel = Arc::new(AtomicBool::new(false));
+            }
             if listed_ok && pending_matches && self.pending.is_none() {
                 if let Some(path) = self.pending_edit.take() {
                     self.view.begin_rename_path(&path);
@@ -783,7 +794,58 @@ impl FilesWindow {
         }
     }
 
+    pub fn on_thumbnail_batch(&mut self, window: u64, generation: u64, results: Vec<(PathBuf, std::result::Result<Option<smooth_platform::image::Pixels>, String>)>) -> bool {
+        if !self.view.accepts(window) {
+            return false;
+        }
+        self.thumb_inflight = false;
+        if self.thumb_cancel.load(Ordering::Acquire) {
+            self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        }
+        if generation != self.view.thumb_generation() {
+            // Cancelled by navigation/refresh: repaint so the new generation can be requested.
+            return true;
+        }
+        if !self.view.grid_active() {
+            // Grid was hidden by split/search/archive without a mode change; discard partial
+            // admissions so re-entering Grid cannot inherit permanently pending paths.
+            self.view.clear_thumbnails();
+            return true;
+        }
+        for (path, result) in results {
+            self.view.apply_thumbnail(generation, path, result);
+        }
+        // Even an all-failed batch must repaint/schedule the next visible range; failures are
+        // negatively cached, so a repaint cannot spin on the same paths.
+        true
+    }
+
+    fn request_thumbnails(&mut self, w: f32, h: f32) {
+        if !self.view.grid_active() {
+            if self.thumb_inflight {
+                self.thumb_cancel.store(true, Ordering::Release);
+                self.view.clear_thumbnails();
+            }
+            return;
+        }
+        if !self.thumb_inflight && self.thumb_cancel.load(Ordering::Acquire) {
+            self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        }
+        if self.thumb_inflight {
+            return;
+        }
+        let (generation, paths) = self.view.thumbnail_requests(w, h);
+        if paths.is_empty() {
+            return;
+        }
+        self.thumb_inflight = true;
+        jobs::files_thumbnail_batch(&self.link, self.view.session(), generation, paths, self.thumb_cancel.clone());
+    }
+
     pub fn close(&mut self) {
+        self.thumb_cancel.store(true, Ordering::Release);
+        self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        self.thumb_inflight = false;
         self.pending_edit = None;
         self.busy = false;
         if self.hwnd != 0 {
@@ -796,6 +858,7 @@ impl FilesWindow {
         }
         self.pending = None;
         self.watch = None;
+        self.view.clear_thumbnails();
         self.view = FilesView::new(PathBuf::new());
         let h = self.hwnd;
         self.hwnd = 0;
@@ -819,7 +882,7 @@ impl FilesWindow {
     }
 
     pub(crate) fn repaint(&mut self, st: &State) -> Result<()> {
-        let (Some(h), Some(layer)) = ((self.hwnd != 0).then_some(self.hwnd), self.layer.as_ref()) else {
+        let Some(h) = (self.hwnd != 0).then_some(self.hwnd) else {
             return Ok(());
         };
         let hwnd = util::hwnd(h);
@@ -836,6 +899,10 @@ impl FilesWindow {
             backdrop.SetSize(Vector2 { X: r.right as f32, Y: r.bottom as f32 })?;
             backdrop.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
         }
+        self.request_thumbnails(w, hgt);
+        let Some(layer) = self.layer.as_ref() else {
+            return Ok(());
+        };
         let hc = self.high_contrast;
         self.view.set_high_contrast(hc);
         let pal = if hc { crate::files_view::high_contrast_palette() } else { st.pal };
@@ -947,6 +1014,8 @@ fn open_impl(folder: PathBuf, select: Option<PathBuf>, gfx: Rc<Gfx>, st: &State,
                     busy: false,
                     split_active: None,
                     split_next: 0,
+                    thumb_cancel: Arc::new(AtomicBool::new(false)),
+                    thumb_inflight: false,
                 };
                 smooth_platform::clipboard::watch(hwnd_isize);
                 jobs::files_places(&win.link, session);

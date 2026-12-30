@@ -1,11 +1,12 @@
 //! Smooth Files view: browser state, shared layout, painting, pointer/keyboard behavior and overlays.
 use crate::context_menu::{self, MenuAction, MenuContext, MenuEntry, MenuKind, MenuLayout};
 use crate::quicklook_ui::{QuickLookAction, QuickLookLayout, QuickLookOverlay};
+use crate::semantic::{self, IconKind};
 use crate::settings_ui::{SettingsAction, SettingsSheet};
 use crate::transfer_ui::{CardAction, ConflictDecision, ConflictOutcome, TransferUi};
 use crate::ui::g;
 use smooth_compose::painter::Shared;
-use smooth_compose::{Align, Painter, TextStyle};
+use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::bookmarks::{same_path, BookmarkList};
 use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::AppConfig;
@@ -20,9 +21,11 @@ use smooth_core::Rect;
 use smooth_platform::folder::{Known, ListError, Place, PlaceKind, Row};
 use smooth_platform::stats::DriveSpace;
 use smooth_platform::util::to_local;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Window tint under the Files surfaces. Glass stays translucent but keeps text contrast.
@@ -104,6 +107,7 @@ pub enum WorkspacePreview {
     ConflictSheet,
     DndDropHighlight,
     Archive,
+    Grid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,6 +472,67 @@ enum Body {
     Rows,
 }
 
+const MAX_THUMBNAILS: usize = 128;
+const MAX_THUMBNAIL_BATCH: usize = 8;
+
+struct ThumbEntry {
+    bitmap: Rc<Bitmap>,
+    tick: u64,
+}
+
+/// Access-order LRU of decoded CPU bitmaps. It never owns a WIC/D2D interface; every eviction,
+/// replacement and clear explicitly releases any uploaded GPU bitmap.
+struct ThumbCache {
+    entries: HashMap<PathBuf, ThumbEntry>,
+    limit: usize,
+    tick: u64,
+}
+
+impl ThumbCache {
+    fn new(limit: usize) -> Self {
+        Self { entries: HashMap::new(), limit: limit.max(1), tick: 0 }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn contains(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+    fn get(&mut self, path: &Path) -> Option<Rc<Bitmap>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(path)?;
+        entry.tick = tick;
+        Some(entry.bitmap.clone())
+    }
+    fn insert(&mut self, path: PathBuf, bitmap: Rc<Bitmap>) {
+        if let Some(old) = self.entries.remove(&path) {
+            old.bitmap.release_gpu();
+        }
+        while self.entries.len() >= self.limit {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(p, _)| p.clone()) else { break };
+            if let Some(old) = self.entries.remove(&oldest) {
+                old.bitmap.release_gpu();
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(path, ThumbEntry { bitmap, tick });
+    }
+    fn clear(&mut self) {
+        for (_, entry) in self.entries.drain() {
+            entry.bitmap.release_gpu();
+        }
+    }
+}
+
+impl Drop for ThumbCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub struct FilesView {
     browser: Browser,
     tracker: Tracker,
@@ -523,6 +588,12 @@ pub struct FilesView {
     drop_highlight: Option<PathBuf>,
     view_mode: ViewMode,
     drive_space: HashMap<char, DriveSpace>,
+    grid_scroll: usize,
+    thumbs: RefCell<ThumbCache>,
+    thumb_pending: RefCell<HashSet<PathBuf>>,
+    thumb_failed: RefCell<HashSet<PathBuf>>,
+    thumb_generation: u64,
+    thumb_folder: PathBuf,
 }
 
 fn synthetic_places() -> Vec<Place> {
@@ -550,6 +621,7 @@ impl FilesView {
 
     fn with_places(folder: PathBuf, places: Vec<Place>) -> Self {
         let split_path = folder.clone();
+        let thumb_folder = folder.clone();
         Self {
             browser: Browser::new(folder.clone()),
             workspace: Workspace::new(folder),
@@ -605,6 +677,12 @@ impl FilesView {
             drop_highlight: None,
             view_mode: ViewMode::Details,
             drive_space: HashMap::new(),
+            grid_scroll: 0,
+            thumbs: RefCell::new(ThumbCache::new(MAX_THUMBNAILS)),
+            thumb_pending: RefCell::new(HashSet::new()),
+            thumb_failed: RefCell::new(HashSet::new()),
+            thumb_generation: 1,
+            thumb_folder,
         }
     }
 
@@ -1027,6 +1105,28 @@ impl FilesView {
                 return zones;
             }
         }
+        if self.grid_shown() {
+            let visible = self.browser.visible_indices();
+            let layout = self.grid_layout(w, h, visible.len());
+            for pos in layout.visible_range() {
+                let Some(&index) = visible.get(pos) else { continue };
+                let entry = &self.browser.entries()[index];
+                if entry.folder {
+                    zones.push(DropZone { rect: (layout.tile(pos).x, layout.tile(pos).y, layout.tile(pos).w, layout.tile(pos).h), folder: entry.path.clone() });
+                }
+            }
+            let side_layout = self.sidebar_layout(w, h);
+            for item in &side_layout.rows {
+                if let SidebarEntry::Bookmark(index) = item.entry {
+                    if let Some(bm) = self.bookmarks.items().get(index) {
+                        zones.push(DropZone { rect: (item.row.x, item.row.y, item.row.w, item.row.h), folder: bm.path.clone() });
+                    }
+                }
+            }
+            let area = self.grid_area(w, h);
+            zones.push(DropZone { rect: (area.x, area.y, area.w, area.h), folder: self.browser.folder().to_path_buf() });
+            return zones;
+        }
         let rows = Self::rows_for(h);
         let range = self.view_range(rows);
         let visible = self.browser.visible_indices();
@@ -1201,6 +1301,83 @@ impl FilesView {
                 self.drop_highlight = self.browser.entries().iter().find(|e| e.folder).map(|e| e.path.clone());
                 self.hover = None;
             }
+            WorkspacePreview::Grid => {
+                self.settings = None;
+                self.transfer = TransferUi::default();
+                self.palette = None;
+                self.properties = None;
+                self.confirm_delete = None;
+                self.editor = None;
+                self.menu = None;
+                self.quicklook = None;
+                self.archive = None;
+                self.view_mode = ViewMode::Grid;
+                self.grid_scroll = 0;
+                self.scroll_top = 0;
+                self.viewport.set((w, h));
+                let folder = self.browser.folder().to_path_buf();
+                let row = |name: &str, is_folder: bool, size: Option<u64>, modified: i64| Entry {
+                    name: name.into(),
+                    path: folder.join(name),
+                    folder: is_folder,
+                    hidden: false,
+                    size,
+                    modified: Some(modified),
+                };
+                self.browser.set_query("");
+                self.browser.set_entries(vec![
+                    row("design", true, None, 1_767_225_600),
+                    row("src", true, None, 1_767_398_400),
+                    row("build.log", false, Some(14_336), 1_767_312_000),
+                    row("Cargo.toml", false, Some(1_284), 1_767_225_600),
+                    row("cover-light.jpg", false, Some(212_480), 1_767_398_400),
+                    row("project-assets.zip", false, Some(842_240), 1_767_139_200),
+                    row("README.md", false, Some(2_048), 1_767_398_400),
+                    row("screenshot.png", false, Some(184_320), 1_767_398_400),
+                    row("soundtrack.mp3", false, Some(3_145_728), 1_767_139_200),
+                    row("অনেক_লম্বা_বাংলা_স্ক্রিনশট_ফাইলের_নাম_২০২৬_আরও_অনেক_লম্বা_নাম_পরীক্ষা.png", false, Some(245_760), 1_767_398_400),
+                ]);
+                // Build real 24-bit BMP bytes in memory and decode them through WIC, so the
+                // preview exercises the same decoder path as Quick Look without touching disk.
+                let pixels = |ow: u32, oh: u32, a: (u8, u8, u8), b: (u8, u8, u8)| {
+                    let row = (ow * 3).div_ceil(4) * 4;
+                    let size = 54 + row * oh;
+                    let mut bytes = Vec::with_capacity(size as usize);
+                    bytes.extend_from_slice(b"BM");
+                    bytes.extend_from_slice(&size.to_le_bytes());
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&54u32.to_le_bytes());
+                    bytes.extend_from_slice(&40u32.to_le_bytes());
+                    bytes.extend_from_slice(&(ow as i32).to_le_bytes());
+                    bytes.extend_from_slice(&(oh as i32).to_le_bytes());
+                    bytes.extend_from_slice(&1u16.to_le_bytes());
+                    bytes.extend_from_slice(&24u16.to_le_bytes());
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&(row * oh).to_le_bytes());
+                    bytes.extend_from_slice(&2835i32.to_le_bytes());
+                    bytes.extend_from_slice(&2835i32.to_le_bytes());
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    for y in (0..oh).rev() {
+                        let mut line = Vec::with_capacity(row as usize);
+                        for x in 0..ow {
+                            let t = (x + y) as f32 / (ow + oh) as f32;
+                            let c = |p: u8, q: u8| (p as f32 * (1.0 - t) + q as f32 * t) as u8;
+                            line.extend_from_slice(&[c(b.2, a.2), c(b.1, a.1), c(b.0, a.0)]);
+                        }
+                        line.resize(row as usize, 0);
+                        bytes.extend_from_slice(&line);
+                    }
+                    let (pixels, _, _) = smooth_platform::quicklook::decode_image_bytes(&bytes, 192).expect("preview BMP decodes through WIC");
+                    pixels
+                };
+                self.preload_thumbnail(&folder.join("screenshot.png"), pixels(192, 144, (0x2f, 0x7c, 0xf6), (0x9f, 0xbf, 0xff)));
+                self.preload_thumbnail(&folder.join("cover-light.jpg"), pixels(192, 144, (0xf2, 0xc4, 0x8a), (0x6a, 0xb7, 0xb0)));
+                self.preload_thumbnail(&folder.join("অনেক_লম্বা_বাংলা_স্ক্রিনশট_ফাইলের_নাম_২০২৬_আরও_অনেক_লম্বা_নাম_পরীক্ষা.png"), pixels(192, 144, (0xe8, 0x7a, 0x90), (0x9b, 0x8d, 0xff)));
+                let selected = self.browser.visible_indices().iter().position(|&i| self.browser.entries().get(i).is_some_and(|e| e.name == "cover-light.jpg")).unwrap_or(0);
+                self.browser.click(selected, false, false);
+                self.focus_visible = true;
+            }
             WorkspacePreview::Archive => {
                 self.settings = None;
                 self.transfer = TransferUi::default();
@@ -1371,6 +1548,26 @@ impl FilesView {
         let sidebar = Self::sidebar_width(w);
         let rows_y = self.rows_top();
         let list = rect(sidebar, rows_y, (w - sidebar).max(0.0), (h - STATUS - rows_y).max(0.0));
+        if self.grid_shown() {
+            let area = self.grid_area(w, h);
+            let list = rect(area.x, area.y, area.w, area.h);
+            let entries = self.browser.entries();
+            let visible = self.browser.visible_indices();
+            let layout = self.grid_layout(w, h, visible.len());
+            let mut rows = Vec::new();
+            for pos in layout.visible_range() {
+                let Some(&index) = visible.get(pos) else { continue };
+                let entry = &entries[index];
+                rows.push(UiaRow {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                    selected: self.browser.is_selected(index),
+                    focused: self.browser.cursor() == Some(entry.path.as_path()),
+                    rect: layout.tile(pos),
+                });
+            }
+            return (list, rows);
+        }
         if self.is_deep_results_view() {
             let mut rows = Vec::new();
             let cap = self.active_rows_for(h);
@@ -1897,6 +2094,20 @@ impl FilesView {
     }
 
     pub fn clamp_scroll(&mut self, h: f32) {
+        if self.grid_shown() {
+            let (vw, vh) = self.viewport.get();
+            let total = self.browser.visible_indices().len();
+            let layout = self.grid_layout(vw, vh, total);
+            if self.snap_cursor {
+                if let Some(pos) = self.browser.cursor_position() {
+                    self.grid_scroll = layout.reveal_top(pos);
+                }
+                self.snap_cursor = false;
+            } else {
+                self.grid_scroll = layout.clamp_top(self.grid_scroll);
+            }
+            return;
+        }
         let rows = Self::rows_for(h);
         if rows == 0 {
             self.scroll_top = 0;
@@ -2061,6 +2272,14 @@ impl FilesView {
     }
 
     fn reveal_cursor(&mut self, rows: usize) {
+        if self.grid_shown() {
+            let (vw, vh) = self.viewport.get();
+            let total = self.browser.visible_indices().len();
+            if let Some(pos) = self.browser.cursor_position() {
+                self.grid_scroll = self.grid_layout(vw, vh, total).reveal_top(pos);
+            }
+            return;
+        }
         if rows == 0 {
             return;
         }
@@ -2224,7 +2443,7 @@ impl FilesView {
         }
         // Column headers.
         let col_y = self.columns_top();
-        if y >= col_y && y < col_y + COLUMN && x >= sidebar && !self.is_deep_results_view() {
+        if y >= col_y && y < col_y + COLUMN && x >= sidebar && !self.is_deep_results_view() && !self.grid_shown() {
             let columns = Columns::new(w, sidebar);
             let key = if x < columns.size_x {
                 Some(SortKey::Name)
@@ -2418,6 +2637,26 @@ impl FilesView {
                     return Outcome::Changed;
                 }
             }
+        } else if self.grid_shown() {
+            let count = self.browser.visible_indices().len();
+            let layout = self.grid_layout(w, h, count);
+            if let Some(pos) = layout.position_at(x, y) {
+                if right {
+                    if self.entry_at_position(pos).is_some() {
+                        self.item_menu_from_row(pos, x, y, w, h);
+                        return Outcome::Changed;
+                    }
+                } else if self.body() == Body::Rows {
+                    self.browser.click(pos, ctrl, shift);
+                    self.filter_focus = false;
+                    self.focus_visible = true;
+                    return Outcome::Changed;
+                }
+            }
+            if right && self.body() != Body::Error && x >= sidebar && y >= self.columns_top() && y < h - STATUS {
+                self.open_menu_at(MenuKind::Canvas, x, y, w, h);
+                return Outcome::Changed;
+            }
         } else {
             let rows = self.active_rows_for(h);
             if x >= sidebar && y >= rows_y && y < h - STATUS && rows > 0 {
@@ -2471,6 +2710,19 @@ impl FilesView {
             }
             return Outcome::None;
         }
+        if self.grid_shown() {
+            if self.body() != Body::Rows {
+                return Outcome::None;
+            }
+            let count = self.browser.visible_indices().len();
+            if let Some(pos) = self.grid_layout(w, h, count).position_at(x, y) {
+                self.browser.click(pos, false, false);
+                self.focus_visible = true;
+                self.grid_scroll = self.grid_layout(w, h, count).reveal_top(pos);
+                return self.activate_at(pos);
+            }
+            return Outcome::None;
+        }
         if self.body() != Body::Rows {
             return Outcome::None;
         }
@@ -2491,6 +2743,10 @@ impl FilesView {
     }
 
     fn row_position(&self, x: f32, y: f32, w: f32, h: f32, rows: usize) -> Option<usize> {
+        if self.grid_shown() {
+            let count = self.browser.visible_indices().len();
+            return self.grid_layout(w, h, count).position_at(x, y);
+        }
         let sidebar = Self::sidebar_width(w);
         if x < sidebar || rows == 0 {
             return None;
@@ -2782,6 +3038,26 @@ impl FilesView {
             return Outcome::None;
         }
         let (vw, vh) = self.viewport.get();
+        if self.grid_shown() {
+            let count = self.browser.visible_indices().len();
+            if self.body() == Body::Rows && count > 0 {
+                let layout = self.grid_layout(vw, vh, count);
+                if let Some(pos) = self.browser.cursor_position() {
+                    if let Some(&index) = self.browser.visible_indices().get(pos) {
+                        if !self.browser.is_selected(index) {
+                            self.browser.click(pos, false, false);
+                        }
+                        let tile = layout.tile(pos);
+                        if tile.y >= self.columns_top() && tile.y + tile.h <= vh - STATUS {
+                            self.open_menu_at(MenuKind::Item, tile.x + tile.w * 0.5, tile.y + tile.h, vw, vh);
+                            return Outcome::Changed;
+                        }
+                    }
+                }
+            }
+            self.open_menu_at(MenuKind::Canvas, vw * 0.5, vh * 0.5, vw, vh);
+            return Outcome::Changed;
+        }
         if self.body() == Body::Rows {
             if let Some(pos) = self.browser.cursor_position() {
                 if let Some(&index) = self.browser.visible_indices().get(pos) {
@@ -3140,6 +3416,18 @@ impl FilesView {
             self.deep_scroll = self.deep_scroll.min(max);
             return Outcome::Changed;
         }
+        if self.grid_shown() {
+            let (vw, vh) = self.viewport.get();
+            let total = self.browser.visible_indices().len();
+            if total == 0 {
+                return Outcome::None;
+            }
+            let layout = self.grid_layout(vw, vh, total);
+            let step = ((delta / 120).abs().max(1) * 2) as usize;
+            let next = if delta > 0 { self.grid_scroll.saturating_sub(step) } else { self.grid_scroll.saturating_add(step) };
+            self.grid_scroll = layout.clamp_top(next);
+            return Outcome::Changed;
+        }
         let rows = self.active_rows_for(h);
         if rows == 0 {
             return Outcome::None;
@@ -3308,7 +3596,12 @@ impl FilesView {
         if self.view_mode == mode {
             Outcome::None
         } else {
+            if self.view_mode == ViewMode::Grid {
+                self.clear_thumbnails();
+            }
             self.view_mode = mode;
+            self.scroll_top = 0;
+            self.grid_scroll = 0;
             Outcome::Changed
         }
     }
@@ -3316,6 +3609,117 @@ impl FilesView {
     #[allow(dead_code)]
     pub fn view_mode(&self) -> ViewMode {
         self.view_mode
+    }
+
+    pub fn grid_active(&self) -> bool {
+        self.grid_shown()
+    }
+
+    /// True only where Grid owns the whole content pane. Archive listings, deep search and split
+    /// panes keep their dedicated presentation.
+    fn grid_shown(&self) -> bool {
+        self.view_mode == ViewMode::Grid && self.archive.is_none() && !self.is_deep_results_view() && !self.workspace.is_split()
+    }
+
+    fn grid_area(&self, w: f32, h: f32) -> Rect {
+        let sidebar = Self::sidebar_width(w);
+        let top = self.columns_top();
+        rect(sidebar, top, (w - sidebar).max(0.0), (h - STATUS - top).max(0.0))
+    }
+
+    fn grid_layout(&self, w: f32, h: f32, count: usize) -> crate::grid::GridLayout {
+        crate::grid::GridLayout::new(self.grid_area(w, h), count, self.grid_scroll)
+    }
+
+    pub fn clear_thumbnails(&mut self) {
+        self.thumb_generation = self.thumb_generation.wrapping_add(1).max(1);
+        self.thumb_pending.borrow_mut().clear();
+        self.thumb_failed.borrow_mut().clear();
+        self.thumbs.borrow_mut().clear();
+    }
+
+    pub fn note_thumbnail_folder(&mut self, folder: &Path) -> bool {
+        if self.thumb_folder != folder {
+            self.thumb_folder = folder.to_path_buf();
+            self.grid_scroll = 0;
+            self.clear_thumbnails();
+            return true;
+        }
+        false
+    }
+
+    pub fn thumb_generation(&self) -> u64 {
+        self.thumb_generation
+    }
+
+    /// Visible image tiles that still need a decode. Deduplicated by the pending set; failures are
+    /// negatively cached until the folder changes so unsupported codecs cannot spin the UI.
+    pub fn thumbnail_requests(&mut self, w: f32, h: f32) -> (u64, Vec<PathBuf>) {
+        if !self.grid_shown() || self.body() != Body::Rows || self.loading || self.error.is_some() {
+            return (self.thumb_generation, Vec::new());
+        }
+        let visible = self.browser.visible_indices();
+        let layout = self.grid_layout(w, h, visible.len());
+        let mut out = Vec::new();
+        let mut pending = self.thumb_pending.borrow_mut();
+        let failed = self.thumb_failed.borrow();
+        let cache = self.thumbs.borrow();
+        let mut image_slots = 0usize;
+        for pos in layout.visible_range() {
+            if out.len() >= MAX_THUMBNAIL_BATCH {
+                break;
+            }
+            let Some(&index) = visible.get(pos) else { continue };
+            let Some(entry) = self.browser.entries().get(index) else { continue };
+            if semantic::icon_kind(entry) != IconKind::Image {
+                continue;
+            }
+            image_slots += 1;
+            if image_slots > MAX_THUMBNAILS {
+                break;
+            }
+            if cache.contains(&entry.path) || pending.contains(&entry.path) || failed.contains(&entry.path) {
+                continue;
+            }
+            pending.insert(entry.path.clone());
+            out.push(entry.path.clone());
+        }
+        (self.thumb_generation, out)
+    }
+
+    /// Apply a worker result on the UI thread. Stale generations, stale sessions and paths no longer
+    /// present are rejected before any Bitmap is created.
+    pub fn apply_thumbnail(&mut self, generation: u64, path: PathBuf, result: Result<Option<smooth_platform::image::Pixels>, String>) -> bool {
+        if generation != self.thumb_generation {
+            return false;
+        }
+        // Pending membership is generation-qualified and invalidated with the folder, so this
+        // rejects duplicate/late results without scanning a huge folder per decoded tile.
+        if !self.thumb_pending.borrow_mut().remove(&path) {
+            return false;
+        }
+        match result {
+            Ok(Some(pixels)) => {
+                let bitmap = Bitmap::new(pixels.w, pixels.h, pixels.bgra);
+                self.thumbs.borrow_mut().insert(path, bitmap);
+                true
+            }
+            Ok(None) | Err(_) => {
+                // Current-generation None means skipped/unsupported (cancellation bumps the
+                // generation first). Negative-cache it so repaint cannot retry forever.
+                self.thumb_failed.borrow_mut().insert(path);
+                false
+            }
+        }
+    }
+
+    pub fn preload_thumbnail(&mut self, path: &Path, pixels: smooth_platform::image::Pixels) {
+        let bitmap = Bitmap::new(pixels.w, pixels.h, pixels.bgra);
+        self.thumbs.borrow_mut().insert(path.to_path_buf(), bitmap);
+    }
+
+    fn thumbnail(&self, path: &Path) -> Option<Rc<Bitmap>> {
+        self.thumbs.borrow_mut().get(path)
     }
 
     fn dispatch_command_action(&mut self, action: CommandAction) -> Outcome {
@@ -3992,6 +4396,41 @@ impl FilesView {
         }
         self.focus_visible = true;
         self.filter_focus = false;
+        if self.grid_shown() {
+            let (vw, vh) = self.viewport.get();
+            let total = self.browser.visible_indices().len();
+            if total == 0 {
+                return Outcome::None;
+            }
+            if matches!(vk, 0x21..=0x28) {
+                let layout = self.grid_layout(vw, vh, total);
+                let cur = self.browser.cursor_position();
+                let target = match vk {
+                    0x25 => layout.step(cur, -1, 0),
+                    0x27 => layout.step(cur, 1, 0),
+                    0x26 => layout.step(cur, 0, -1),
+                    0x28 => layout.step(cur, 0, 1),
+                    0x21 => layout.step(cur, 0, -(layout.visible_rows.max(1) as i32)),
+                    0x22 => layout.step(cur, 0, layout.visible_rows.max(1) as i32),
+                    0x24 => Some(0),
+                    0x23 => Some(total - 1),
+                    _ => None,
+                };
+                if let Some(pos) = target {
+                    if cur == Some(pos) {
+                        return Outcome::None;
+                    }
+                    if let Some(c) = cur {
+                        self.browser.move_cursor(pos as i32 - c as i32, shift);
+                    } else {
+                        self.browser.click(pos, false, shift);
+                    }
+                    self.grid_scroll = layout.reveal_top(pos);
+                    return Outcome::Changed;
+                }
+                return Outcome::None;
+            }
+        }
         match vk {
             0x26 | 0x25 => {
                 self.browser.move_cursor(-1, shift);
@@ -4107,6 +4546,104 @@ impl FilesView {
         self.viewport.set((self.viewport.get().0, h));
         let rows = self.active_rows_for(h);
         self.key(vk, ctrl, shift, alt, rows)
+    }
+
+    fn paint_grid(&self, p: &mut Painter, w: f32, h: f32, sidebar: f32, skin: &Skin, pal: &Palette) {
+        let rows_y = self.columns_top();
+        match self.body() {
+            Body::Rows => {}
+            Body::Empty => {
+                text_message(p, tr("This folder is empty"), sidebar, rows_y, w, h, pal);
+                return;
+            }
+            Body::NoMatches => {
+                text_message(p, tr("No matches"), sidebar, rows_y, w, h, pal);
+                return;
+            }
+            Body::Loading => {
+                text_message(p, tr("Loading…"), sidebar, rows_y, w, h, pal);
+                return;
+            }
+            Body::Error => {
+                text_message(p, tr("This folder could not be opened"), sidebar, rows_y, w, h, pal);
+                return;
+            }
+        }
+        let visible = self.browser.visible_indices();
+        let layout = self.grid_layout(w, h, visible.len());
+        let hover = self.hover;
+        let cursor_pos = self.browser.cursor_position();
+        for pos in layout.visible_range() {
+            let Some(&index) = visible.get(pos) else { continue };
+            let Some(entry) = self.browser.entries().get(index) else { continue };
+            let tile = layout.tile(pos);
+            let selected = self.browser.is_selected(index);
+            let cursor = cursor_pos == Some(pos);
+            let hot = hover.is_some_and(|(x, y)| x >= tile.x && x < tile.x + tile.w && y >= tile.y && y < tile.y + tile.h);
+            let on_accent = selected && self.high_contrast;
+            let bg = if on_accent {
+                pal.accent
+            } else if selected {
+                skin.selected
+            } else if hot {
+                skin.hover
+            } else {
+                skin.layer2
+            };
+            p.fill(tile, 10.0, bg);
+            if selected && !on_accent {
+                p.stroke(tile, 10.0, 1.5, pal.accent);
+            }
+            if cursor && self.focus_visible {
+                p.stroke(tile, 10.0, 1.5, pal.accent);
+            }
+            if self.drop_highlight.as_deref() == Some(entry.path.as_path()) && entry.folder {
+                p.stroke(tile, 10.0, 2.0, pal.accent);
+            }
+            let frame = layout.thumb_frame(tile);
+            p.fill(frame, 8.0, if on_accent { pal.card } else { skin.layer1 });
+            if !self.high_contrast {
+                p.stroke(frame, 8.0, 1.0, skin.line.alpha(0.7));
+            }
+            let kind = semantic::icon_kind(entry);
+            let bitmap = if kind == IconKind::Image { self.thumbnail(&entry.path) } else { None };
+            if let Some(bitmap) = bitmap.as_ref() {
+                p.clip(frame);
+                p.image_fit_rounded(bitmap, rect(frame.x + 2.0, frame.y + 2.0, (frame.w - 4.0).max(0.0), (frame.h - 4.0).max(0.0)), 7.0, 1.0, if selected && !on_accent { 0.88 } else { 1.0 });
+                p.unclip();
+            }
+            if bitmap.is_none() {
+                let (tint, ink) = icon_colors(kind, skin, pal, on_accent, self.high_contrast);
+                let size = (frame.w.min(frame.h) * 0.44).clamp(28.0, 52.0);
+                let ir = rect(frame.x + (frame.w - size) / 2.0, frame.y + (frame.h - size) / 2.0, size, size);
+                semantic::paint_icon(p, kind, ir, tint, ink);
+            }
+            if self.cut_paths.contains(&entry.path) {
+                p.fill(frame, 8.0, black_alpha(0.18));
+            }
+            if selected {
+                let bx = tile.x + tile.w - 22.0;
+                let by = tile.y + 14.0;
+                p.circle(bx + 8.0, by + 8.0, 8.0, if on_accent { pal.on_accent } else { pal.accent });
+                p.polyline(&[(bx + 4.0, by + 8.2), (bx + 7.0, by + 11.2), (bx + 12.0, by + 5.0)], 1.6, if on_accent { pal.accent } else { pal.on_accent });
+            }
+            let (first, second) = grid_two_lines(p, &entry.name, (tile.w - 16.0).max(0.0));
+            let fg = if on_accent {
+                pal.on_accent
+            } else if selected || self.high_contrast {
+                pal.text
+            } else if self.cut_paths.contains(&entry.path) {
+                pal.faint
+            } else {
+                pal.text
+            };
+            let label_w = (tile.w - 16.0).max(0.0);
+            let label_y = frame.y + frame.h + 7.0;
+            p.text(&first, rect(tile.x + 8.0, label_y, label_w, 17.0), TextStyle { size: 12.0, weight: if selected { 600 } else { 500 }, align: Align::Center, color: fg, wrap: false });
+            if !second.is_empty() {
+                p.text(&second, rect(tile.x + 8.0, label_y + 16.0, label_w, 16.0), TextStyle { size: 11.5, weight: 400, align: Align::Center, color: fg.alpha(0.86), wrap: false });
+            }
+        }
     }
 
     pub fn paint(&self, p: &mut Painter, w: f32, h: f32, pal: &Palette) {
@@ -4442,12 +4979,15 @@ impl FilesView {
             }
         }
 
-        // Column headers.
+        // Column headers (Details only; Grid tiles own the content pane).
         let columns = Columns::new(w, sidebar);
         let cy = self.columns_top();
-        p.fill(rect(sidebar, cy, w - sidebar, COLUMN), 0.0, skin.layer1);
+        let grid_mode = self.grid_shown();
         let sort = self.browser.sort();
         let deep_mode = self.is_deep_results_view();
+        if !grid_mode {
+            p.fill(rect(sidebar, cy, w - sidebar, COLUMN), 0.0, skin.layer1);
+        }
         let arrow = |key: SortKey| {
             if !deep_mode && self.browser.query().trim().is_empty() && sort.key == key {
                 if sort.ascending {
@@ -4459,22 +4999,24 @@ impl FilesView {
                 ""
             }
         };
-        let header_color = if self.high_contrast { pal.dim } else { pal.dim.alpha(0.82) };
+        let header_color = if self.high_contrast { pal.dim } else { pal.dim.alpha(0.95) };
         let header = |label: &str, x: f32, width: f32, key: SortKey, align: Align| {
             if width <= 0.0 {
                 return;
             }
-            let s = format!("{}{}", label.to_uppercase(), arrow(key));
-            text!(&s, rect(x, cy, width, COLUMN), 11.5, 600, header_color, align);
+            let s = format!("{}{}", label, arrow(key));
+            text!(&s, rect(x, cy, width, COLUMN), 12.0, 600, if self.high_contrast { pal.text } else { header_color }, align);
         };
-        header(tr("Name"), columns.name_x, columns.name_w, SortKey::Name, Align::Left);
-        header(tr("Size"), columns.size_x, columns.size_w - SIZE_RIGHT_PAD, SortKey::Size, Align::Right);
-        header(if self.archive.is_some() { tr("Compressed") } else { tr("Type") }, columns.type_x, columns.type_w, SortKey::Kind, Align::Left);
-        header(tr("Modified"), columns.modified_x, columns.modified_w, SortKey::Modified, Align::Left);
-        p.fill(rect(sidebar, cy + COLUMN - 1.0, w - sidebar, 1.0), 0.0, skin.line);
+        if !grid_mode {
+            header(tr("Name"), columns.name_x, columns.name_w, SortKey::Name, Align::Left);
+            header(tr("Size"), columns.size_x, columns.size_w - SIZE_RIGHT_PAD, SortKey::Size, Align::Right);
+            header(if self.archive.is_some() { tr("Compressed") } else { tr("Type") }, columns.type_x, columns.type_w, SortKey::Kind, Align::Left);
+            header(tr("Modified"), columns.modified_x, columns.modified_w, SortKey::Modified, Align::Left);
+            p.fill(rect(sidebar, cy + COLUMN - 1.0, w - sidebar, 1.0), 0.0, skin.line);
+        }
 
-        // Details area.
-        let rows_y = cy + COLUMN;
+        // Content area: Grid tiles or Details rows.
+        let rows_y = if grid_mode { cy } else { cy + COLUMN };
         let area = rect(sidebar, rows_y, w - sidebar, (h - STATUS - rows_y).max(0.0));
         p.fill(area, 0.0, skin.layer1);
         if self.drop_highlight.as_deref() == Some(self.browser.folder()) {
@@ -4494,7 +5036,9 @@ impl FilesView {
                 rgb(0x0B57D0)
             }
         };
-        if deep_mode {
+        if grid_mode {
+            self.paint_grid(p, w, h, sidebar, &skin, pal);
+        } else if deep_mode {
             if self.deep_results.is_empty() {
                 let msg = if self.deep_searching { tr("Searching subfolders…") } else { tr("No matches") };
                 text!(msg, rect(sidebar + 24.0, rows_y + 48.0, (w - sidebar - 48.0).max(0.0), 28.0), 14.0, 400, pal.dim, Align::Left);
@@ -4523,20 +5067,9 @@ impl FilesView {
                         pal.dim
                     };
                     let tmp_entry = Entry { name: hit.name.clone(), path: hit.path.clone(), folder: hit.folder, hidden: hit.hidden, size: hit.size, modified: hit.modified };
-                    let icon_color = if selected && self.high_contrast {
-                        pal.on_accent
-                    } else if hit.folder {
-                        if self.high_contrast {
-                            pal.text
-                        } else {
-                            skin.folder_icon
-                        }
-                    } else if self.high_contrast {
-                        pal.text
-                    } else {
-                        file_tint(&tmp_entry, &skin)
-                    };
-                    p.icon(entry_glyph(&tmp_entry), rect(sidebar + 18.0, y + 4.0, 18.0, 22.0), 14.0, icon_color);
+                    let kind = semantic::icon_kind(&tmp_entry);
+                    let (icon_color, ink) = icon_colors(kind, &skin, pal, selected && self.high_contrast, self.high_contrast);
+                    semantic::paint_icon(p, kind, rect(sidebar + 18.0, y + 5.0, 18.0, 18.0), icon_color, ink);
                     let name_fg = if selected { on_row } else { pal.text };
                     draw_highlighted_fitted(p, &hit.name, &hit.positions, rect(columns.name_x, y + 4.0, columns.name_w, 20.0), 12.5, if selected { 600 } else { 500 }, name_fg, match_accent(selected));
                     let subtitle_raw = if hit.rel_dir.is_empty() { tr("This folder") } else { hit.rel_dir.as_str() };
@@ -4597,20 +5130,9 @@ impl FilesView {
                     } else {
                         pal.dim
                     };
-                    let icon_color = if selected && self.high_contrast {
-                        pal.on_accent
-                    } else if entry.folder {
-                        if self.high_contrast {
-                            pal.text
-                        } else {
-                            skin.folder_icon
-                        }
-                    } else if self.high_contrast {
-                        pal.text
-                    } else {
-                        file_tint(entry, &skin)
-                    };
-                    p.icon(entry_glyph(entry), rect(sidebar + 18.0, y, 18.0, ROW_H), 14.0, faded(icon_color));
+                    let kind = semantic::icon_kind(entry);
+                    let (icon_color, ink) = icon_colors(kind, &skin, pal, selected && self.high_contrast, self.high_contrast);
+                    semantic::paint_icon(p, kind, rect(sidebar + 18.0, y + 8.0, 18.0, 18.0), faded(icon_color), faded(ink));
                     if let Some(edit) = self.editor.as_ref().filter(|e| e.path == entry.path) {
                         let field = rect(columns.name_x - 4.0, y + 3.0, (columns.name_w + 8.0).max(90.0), ROW_H - 6.0);
                         p.fill(field, 5.0, skin.layer2);
@@ -4651,9 +5173,7 @@ impl FilesView {
                     }
                     text!(&size_text(entry), rect(columns.size_x, y, columns.size_w - SIZE_RIGHT_PAD, ROW_H), 11.5, 400, faded(if selected { on_row } else { pal.dim }), Align::Right);
                     if columns.type_w > 0.0 {
-                        let kind = if entry.folder {
-                            "—".to_string()
-                        } else if let Some(c) = self.archive.as_ref().and_then(|a| a.compressed.get(&entry.path)).copied() {
+                        let kind = if let Some(c) = self.archive.as_ref().and_then(|a| a.compressed.get(&entry.path)).copied() {
                             if c >= 1_048_576 {
                                 format!("{:.1} MB", c as f64 / 1_048_576.0)
                             } else {
@@ -5508,20 +6028,9 @@ impl FilesView {
                 pal.text.alpha(0.94)
             };
             let secondary = if on_selected { pal.on_accent } else { pal.dim };
-            let icon_color = if on_selected {
-                pal.on_accent
-            } else if entry.folder {
-                if self.high_contrast {
-                    pal.text
-                } else {
-                    skin.folder_icon
-                }
-            } else if self.high_contrast {
-                pal.text
-            } else {
-                file_tint(entry, skin)
-            };
-            p.icon(entry_glyph(entry), rect(pane.x + 17.0, y, 18.0, ROW_H), 14.0, icon_color);
+            let kind = semantic::icon_kind(entry);
+            let (icon_color, ink) = icon_colors(kind, skin, pal, on_selected, self.high_contrast);
+            semantic::paint_icon(p, kind, rect(pane.x + 17.0, y + 8.0, 18.0, 18.0), icon_color, ink);
             let name = fit_text(p, &entry.name, 12.0, if is_selected { 600 } else { 400 }, name_w);
             p.text(&name, rect(left + 24.0, y, name_w, ROW_H), TextStyle { size: 12.0, weight: if is_selected { 600 } else { 400 }, align: Align::Left, color: text_color, wrap: false });
             p.text(&size_text(entry), rect(size_x, y, size_w - 10.0, ROW_H), TextStyle { size: 11.0, weight: 400, align: Align::Right, color: secondary, wrap: false });
@@ -5676,6 +6185,165 @@ fn breadcrumb_label(path: &Path) -> String {
     }
 }
 
+fn text_message(p: &Painter, msg: &str, sidebar: f32, top: f32, w: f32, _h: f32, pal: &Palette) {
+    let area = rect(sidebar + 22.0, top + 44.0, (w - sidebar - 44.0).max(0.0), 28.0);
+    p.text(msg, area, TextStyle { size: 14.0, weight: 400, align: Align::Left, color: pal.dim, wrap: false });
+}
+
+/// Marks that continue the preceding base cluster. A line break before one of these splits a
+/// consonant/vowel or emoji sequence; viramas also bind the following consonant into a cluster.
+fn is_extending(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+        | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+        | 0x0711 | 0x0730..=0x074A | 0x07A6..=0x07B0 | 0x07EB..=0x07F3 | 0x0816..=0x0819 | 0x081B..=0x0823 | 0x0825..=0x0827
+        | 0x0829..=0x082D | 0x0859..=0x085B | 0x08D3..=0x08E1 | 0x08E3..=0x0902 | 0x093A | 0x093C | 0x0941..=0x0948 | 0x094D
+        | 0x0951..=0x0957 | 0x0962..=0x0963 | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09C4 | 0x09C7..=0x09C8 | 0x09CB..=0x09CD | 0x09D7 | 0x09E2..=0x09E3 | 0x09FE
+        | 0x0A01..=0x0A02 | 0x0A3C | 0x0A41..=0x0A42 | 0x0A47..=0x0A48 | 0x0A4B..=0x0A4D | 0x0A51 | 0x0A70..=0x0A71 | 0x0A75
+        | 0x0A81..=0x0A82 | 0x0ABC | 0x0AC1..=0x0AC5 | 0x0AC7..=0x0AC8 | 0x0ACD | 0x0AE2..=0x0AE3 | 0x0AFA..=0x0AFF
+        | 0x0B01 | 0x0B3C | 0x0B3F | 0x0B41..=0x0B44 | 0x0B4D | 0x0B56 | 0x0B62..=0x0B63 | 0x0B82 | 0x0BC0 | 0x0BCD
+        | 0x0C00 | 0x0C04 | 0x0C3E..=0x0C40 | 0x0C46..=0x0C48 | 0x0C4A..=0x0C4D | 0x0C55..=0x0C56 | 0x0C62..=0x0C63
+        | 0x0C81 | 0x0CBC | 0x0CBF | 0x0CC6 | 0x0CCC..=0x0CCD | 0x0CE2..=0x0CE3 | 0x0D00..=0x0D01 | 0x0D3B..=0x0D3C
+        | 0x0D41..=0x0D44 | 0x0D4D | 0x0D62..=0x0D63 | 0x0D81 | 0x0DCA | 0x0DD2..=0x0DD4 | 0x0DD6 | 0x0E31 | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECD | 0x0F18..=0x0F19 | 0x0F35 | 0x0F37 | 0x0F39
+        | 0x0F71..=0x0F7E | 0x0F80..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0F97 | 0x0F99..=0x0FBC | 0x0FC6
+        | 0x102D..=0x1030 | 0x1032..=0x1037 | 0x1039..=0x103A | 0x103D..=0x103E | 0x1058..=0x1059 | 0x105E..=0x1060
+        | 0x1071..=0x1074 | 0x1082 | 0x1085..=0x1086 | 0x108D | 0x109D | 0x135D..=0x135F | 0x1712..=0x1714 | 0x1732..=0x1734
+        | 0x1752..=0x1753 | 0x1772..=0x1773 | 0x17B4..=0x17B5 | 0x17B7..=0x17BD | 0x17C6 | 0x17C9..=0x17D3 | 0x17DD
+        | 0x180B..=0x180D | 0x1885..=0x1886 | 0x18A9 | 0x1920..=0x1922 | 0x1927..=0x1928 | 0x1932 | 0x1939..=0x193B
+        | 0x1A17..=0x1A18 | 0x1A1B | 0x1A56 | 0x1A58..=0x1A5E | 0x1A60 | 0x1A62 | 0x1A65..=0x1A6C | 0x1A73..=0x1A7C | 0x1A7F
+        | 0x1AB0..=0x1AFF | 0x1B00..=0x1B03 | 0x1B34 | 0x1B36..=0x1B3A | 0x1B3C | 0x1B42 | 0x1B6B..=0x1B73 | 0x1B80..=0x1B81
+        | 0x1BA2..=0x1BA5 | 0x1BA8..=0x1BA9 | 0x1BAB..=0x1BAD | 0x1BE6 | 0x1BE8..=0x1BE9 | 0x1BED | 0x1BEF..=0x1BF1
+        | 0x1C2C..=0x1C33 | 0x1C36..=0x1C37 | 0x1CD0..=0x1CD2 | 0x1CD4..=0x1CE0 | 0x1CE2..=0x1CE8 | 0x1CED | 0x1CF4
+        | 0x1CF8..=0x1CF9 | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0x2CEF..=0x2CF1 | 0x2D7F | 0x2DE0..=0x2DFF | 0x302A..=0x302D
+        | 0x3099..=0x309A | 0xA66F..=0xA672 | 0xA674..=0xA67D | 0xA69E..=0xA69F | 0xA6F0..=0xA6F1 | 0xA802 | 0xA806 | 0xA80B
+        | 0xA825..=0xA826 | 0xA8C4..=0xA8C5 | 0xA8E0..=0xA8F1 | 0xA926..=0xA92D | 0xA947..=0xA951 | 0xA980..=0xA982 | 0xA9B3
+        | 0xA9B6..=0xA9B9 | 0xA9BC..=0xA9BD | 0xA9C0 | 0xA9E5 | 0xAA29..=0xAA2E | 0xAA31..=0xAA32 | 0xAA35..=0xAA36 | 0xAA43
+        | 0xAA4C | 0xAA7C | 0xAAB0 | 0xAAB2..=0xAAB4 | 0xAAB7..=0xAAB8 | 0xAABE..=0xAABF | 0xAAC1 | 0xAAEC..=0xAAED | 0xAAF6
+        | 0xABE5 | 0xABE8 | 0xABED | 0xFB1E | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x101FD | 0x102E0 | 0x10376..=0x1037A
+        | 0x10A01..=0x10A03 | 0x10A05..=0x10A06 | 0x10A0C..=0x10A0F | 0x10A38..=0x10A3A | 0x10A3F | 0x10AE5..=0x10AE6
+        | 0x10D24..=0x10D27 | 0x10EAB..=0x10EAC | 0x10F46..=0x10F50 | 0x11001 | 0x11038..=0x11046 | 0x1107F..=0x11081
+        | 0x110B3..=0x110B6 | 0x110B9..=0x110BA | 0x11100..=0x11102 | 0x11127..=0x1112B | 0x1112D..=0x11134 | 0x11173
+        | 0x11180..=0x11181 | 0x111B6..=0x111BE | 0x111C9..=0x111CC | 0x111CF | 0x1122F..=0x11231 | 0x11234 | 0x11236..=0x11237
+        | 0x1123E | 0x112DF | 0x112E3..=0x112EA | 0x11300..=0x11301 | 0x1133B..=0x1133C | 0x11340 | 0x11366..=0x1136C
+        | 0x11370..=0x11374 | 0x11438..=0x1143F | 0x11442..=0x11444 | 0x11446 | 0x1145E | 0x114B3..=0x114B8 | 0x114BA
+        | 0x114BF..=0x114C0 | 0x114C2..=0x114C3 | 0x115B2..=0x115B5 | 0x115BC..=0x115BD | 0x115BF..=0x115C0 | 0x115DC..=0x115DD
+        | 0x11633..=0x1163A | 0x1163D | 0x1163F..=0x11640 | 0x116AB | 0x116AD | 0x116B0..=0x116B5 | 0x116B7 | 0x1171D..=0x1171F
+        | 0x11722..=0x11725 | 0x11727..=0x1172B | 0x1182F..=0x11837 | 0x11839..=0x1183A | 0x1193B..=0x1193C | 0x1193E | 0x11943
+        | 0x119D4..=0x119D7 | 0x119DA..=0x119DB | 0x119E0 | 0x11A01..=0x11A0A | 0x11A33..=0x11A38 | 0x11A3B..=0x11A3E
+        | 0x11A47 | 0x11A51..=0x11A56 | 0x11A59..=0x11A5B | 0x11A8A..=0x11A96 | 0x11A98..=0x11A99 | 0x11C30..=0x11C36
+        | 0x11C38..=0x11C3D | 0x11C3F | 0x11C92..=0x11CA7 | 0x11CAA..=0x11CB0 | 0x11CB2..=0x11CB3 | 0x11CB5..=0x11CB6
+        | 0x11D31..=0x11D36 | 0x11D3A | 0x11D3C..=0x11D3D | 0x11D3F..=0x11D45 | 0x11D47 | 0x11D90..=0x11D91 | 0x11D95
+        | 0x11D97 | 0x11EF3..=0x11EF4 | 0x11F00..=0x11F01 | 0x11F36..=0x11F3A | 0x11F40 | 0x11F42 | 0x1D167..=0x1D169
+        | 0x1D17B..=0x1D182 | 0x1D185..=0x1D18B | 0x1D1AA..=0x1D1AD | 0x1D242..=0x1D244 | 0x1DA00..=0x1DA36
+        | 0x1DA3B..=0x1DA6C | 0x1DA75 | 0x1DA84 | 0x1DA9B..=0x1DA9F | 0x1DAA1..=0x1DAAF | 0x1E000..=0x1E006
+        | 0x1E008..=0x1E018 | 0x1E01B..=0x1E021 | 0x1E023..=0x1E024 | 0x1E026..=0x1E02A | 0x1E130..=0x1E136 | 0x1E2EC..=0x1E2EF
+        | 0x1E8D0..=0x1E8D6 | 0x1E944..=0x1E94A | 0xE0100..=0xE01EF | 0x200D | 0x1F3FB..=0x1F3FF)
+}
+
+fn is_virama(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x094D
+            | 0x09CD
+            | 0x0A4D
+            | 0x0ACD
+            | 0x0B4D
+            | 0x0BCD
+            | 0x0C4D
+            | 0x0CCD
+            | 0x0D3B
+            | 0x0D3C
+            | 0x0D4D
+            | 0x0DCA
+            | 0x0E3A
+            | 0x0EBA
+            | 0x0F84
+            | 0x1039
+            | 0x103A
+            | 0x1714
+            | 0x1734
+            | 0x17D2
+            | 0x1A60
+            | 0x1B44
+            | 0x1BAA
+            | 0x1BF2
+            | 0x1BF3
+            | 0xA806
+            | 0xA8C4
+            | 0xA953
+            | 0xA9C0
+            | 0xAAF6
+            | 0xABED
+            | 0x10A3F
+            | 0x11046
+            | 0x1107F
+            | 0x110B9
+            | 0x11133
+            | 0x111C0
+            | 0x11235
+            | 0x112EA
+            | 0x1134D
+            | 0x11442
+            | 0x114C2
+            | 0x115BF
+            | 0x1163F
+            | 0x116B6
+            | 0x1172B
+            | 0x11839
+            | 0x1193D
+            | 0x1193E
+            | 0x119E0
+            | 0x11A34
+            | 0x11A47
+            | 0x11A99
+            | 0x11C3F
+            | 0x11D44
+            | 0x11D45
+            | 0x11D97
+            | 0x11F41
+            | 0x11F42
+    )
+}
+
+fn cluster_starts(chars: &[char]) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, ch) in chars.iter().enumerate().skip(1) {
+        let prev = chars[i - 1];
+        if !is_extending(*ch) && !is_virama(prev) && prev != '\u{200D}' {
+            starts.push(i);
+        }
+    }
+    starts
+}
+
+/// Measured two-line clamp for a tile caption: line one uses as much as fits, line two has the
+/// single trailing ellipsis. Breaks only at cluster boundaries and prefers a word boundary.
+fn grid_two_lines(p: &Painter, name: &str, max_width: f32) -> (String, String) {
+    if p.measure(name, 12.0, 500) <= max_width {
+        return (name.to_string(), String::new());
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let starts = cluster_starts(&chars);
+    let mut split = starts.get(1).copied().unwrap_or(chars.len());
+    for &at in starts.iter().skip(1) {
+        let prefix: String = chars[..at].iter().collect();
+        if p.measure(&prefix, 12.0, 500) <= max_width {
+            split = at;
+        } else {
+            break;
+        }
+    }
+    if let Some(space) = chars.iter().enumerate().take(split).rev().find(|(_, c)| c.is_whitespace()).map(|(i, _)| i) {
+        if space > 0 {
+            split = space;
+        }
+    }
+    let first: String = chars[..split].iter().collect::<String>().trim_end().to_string();
+    let rest: String = chars[split..].iter().collect::<String>().trim_start().to_string();
+    (first, fit_text(p, &rest, 11.5, 400, max_width))
+}
+
 fn fit_text(p: &Painter, text: &str, size: f32, weight: u16, max_width: f32) -> String {
     if max_width <= 0.0 {
         return String::new();
@@ -5687,17 +6355,21 @@ fn fit_text(p: &Painter, text: &str, size: f32, weight: u16, max_width: f32) -> 
     if p.measure(ellipsis, size, weight) > max_width {
         return String::new();
     }
+    let chars: Vec<char> = text.chars().collect();
+    let starts = cluster_starts(&chars);
     let mut out = String::new();
-    for ch in text.chars() {
-        let mut candidate = out.clone();
-        candidate.push(ch);
-        candidate.push('…');
-        if p.measure(&candidate, size, weight) > max_width {
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(chars.len());
+        let candidate: String = chars[start..end].iter().collect();
+        let mut trial = out.clone();
+        trial.push_str(&candidate);
+        trial.push('…');
+        if p.measure(&trial, size, weight) > max_width {
             break;
         }
-        out.push(ch);
+        out.push_str(&candidate);
     }
-    while out.ends_with('\u{09CD}') || out.ends_with(' ') {
+    while out.ends_with(' ') {
         out.pop();
     }
     out.push('…');
@@ -5933,35 +6605,21 @@ fn place_glyph(kind: &PlaceKind) -> char {
     }
 }
 
-fn entry_glyph(entry: &Entry) -> char {
-    if entry.folder {
-        return g::FOLDER_FILLED;
+fn icon_colors(kind: IconKind, skin: &Skin, pal: &Palette, on_accent: bool, high_contrast: bool) -> (Color, Color) {
+    if on_accent {
+        return (pal.on_accent, pal.on_accent);
     }
-    let ext = entry.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if is_media_ext(&ext) {
-        g::PICTURE
+    let tint = if high_contrast {
+        pal.text
     } else {
-        g::FILE
-    }
-}
-
-fn is_media_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico")
-}
-
-fn is_code_ext(ext: &str) -> bool {
-    matches!(ext, "toml" | "rs" | "json" | "yaml" | "yml" | "js" | "ts" | "tsx" | "jsx" | "css" | "html" | "xml" | "sh" | "ps1" | "py" | "c" | "h" | "cpp")
-}
-
-fn file_tint(entry: &Entry, skin: &Skin) -> Color {
-    let ext = entry.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if is_media_ext(&ext) {
-        skin.media_icon
-    } else if is_code_ext(&ext) {
-        skin.code_icon
-    } else {
-        skin.doc_icon
-    }
+        match kind {
+            IconKind::Folder | IconKind::Archive => skin.folder_icon,
+            IconKind::Image | IconKind::Audio | IconKind::Video => skin.media_icon,
+            IconKind::Code => skin.code_icon,
+            _ => skin.doc_icon,
+        }
+    };
+    (tint, if pal.dark { tint.alpha(0.62) } else { tint.alpha(0.72) })
 }
 
 struct Columns {
@@ -6031,11 +6689,7 @@ fn size_text(entry: &Entry) -> String {
     }
 }
 fn type_text(entry: &Entry) -> String {
-    if entry.folder {
-        tr("Folder").into()
-    } else {
-        entry.path.extension().map(|e| format!("{} {}", tr("File"), e.to_string_lossy().to_uppercase())).unwrap_or_else(|| tr("File").into())
-    }
+    semantic::type_label(entry)
 }
 fn modified_text(modified: Option<i64>, utc: bool) -> String {
     let Some(raw) = modified else {
@@ -6930,5 +7584,170 @@ mod tests {
         assert!(v.set_drive_space(&[('D', None)]));
         assert!(!v.drive_space.contains_key(&'D'));
         assert!(!v.set_drive_space(&[('D', None)]));
+    }
+}
+
+#[cfg(test)]
+mod m2_tests {
+    use super::*;
+
+    fn grid_ready() -> FilesView {
+        let mut v = FilesView::fixture();
+        v.viewport.set((1000.0, 680.0));
+        assert_eq!(v.set_view_mode(ViewMode::Grid), Outcome::Changed);
+        v
+    }
+
+    fn pos_of(v: &FilesView, name: &str) -> usize {
+        let entries = v.browser.entries();
+        let index = entries.iter().position(|e| e.name == name).expect("fixture row");
+        v.browser.visible_indices().iter().position(|&i| i == index).expect("visible row")
+    }
+
+    #[test]
+    fn grid_keyboard_uses_two_dimensional_layout_and_shift_extends_selection() {
+        let mut v = grid_ready();
+        let count = v.browser.visible_indices().len();
+        let cols = v.grid_layout(1000.0, 680.0, count).cols;
+        v.browser.click(0, false, false);
+        assert_eq!(v.key(0x27, false, false, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(1));
+        assert_eq!(v.key(0x26, false, false, false, 10), Outcome::None);
+        assert_eq!(v.key(0x28, false, false, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(1 + cols));
+        assert_eq!(v.key(0x26, false, false, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(1));
+        v.browser.click(0, false, false);
+        assert_eq!(v.key(0x27, false, true, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(1));
+        assert!(v.selected_paths().len() >= 2);
+        assert_eq!(v.key(0x25, false, false, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(0));
+        assert_eq!(v.key(0x25, false, false, false, 10), Outcome::None);
+    }
+
+    #[test]
+    fn grid_keyboard_reveals_scrolled_row_and_space_opens_quick_look() {
+        let mut v = grid_ready();
+        v.viewport.set((1000.0, 420.0));
+        let count = v.browser.visible_indices().len();
+        let layout = v.grid_layout(1000.0, 420.0, count);
+        assert!(layout.max_top() > 0);
+        v.browser.click(0, false, false);
+        assert_eq!(v.key(0x28, false, false, false, 10), Outcome::Changed);
+        assert_eq!(v.browser.cursor_position(), Some(layout.cols));
+        assert_eq!(v.grid_scroll, 1);
+        let readme = pos_of(&v, "README.md");
+        v.browser.click(readme, false, false);
+        match v.key(0x20, false, false, false, 10) {
+            Outcome::QuickLookLoad { path, is_folder, .. } => {
+                assert_eq!(path, v.browser.folder().join("README.md"));
+                assert!(!is_folder);
+            }
+            other => panic!("expected QuickLookLoad, got {other:?}"),
+        }
+        assert!(v.quicklook_open());
+        assert!(matches!(v.key(0x1B, false, false, false, 10), Outcome::QuickLookClose));
+        assert!(!v.quicklook_open());
+    }
+
+    #[test]
+    fn grid_uia_bounds_drag_start_and_context_target_match_tiles() {
+        let mut v = grid_ready();
+        let count = v.browser.visible_indices().len();
+        let layout = v.grid_layout(1000.0, 680.0, count);
+        let (_, rows) = v.uia_rows(1000.0, 680.0);
+        assert_eq!(rows.len(), layout.visible_range().count());
+        for (row, pos) in rows.iter().zip(layout.visible_range()) {
+            assert_eq!(row.rect, layout.tile(pos));
+        }
+        let readme = pos_of(&v, "README.md");
+        let tile = layout.tile(readme);
+        assert!(v.drag_candidates(tile.x + tile.w / 2.0, tile.y + tile.h / 2.0, 1000.0, 680.0).is_some());
+        // An actual gutter click next to the selected tile is not a drag start.
+        assert!(v.drag_candidates(tile.x - crate::grid::GRID_GAP / 2.0, tile.y + tile.h / 2.0, 1000.0, 680.0).is_none());
+        v.item_menu_from_row(readme, tile.x + 10.0, tile.y + 10.0, 1000.0, 680.0);
+        assert!(matches!(v.menu, Some(Menu { kind: MenuKind::Item, .. })));
+    }
+
+    #[test]
+    fn thumbnail_cache_is_bounded_lru_and_clears_gpu_entries() {
+        let mut cache = ThumbCache::new(128);
+        let bitmap = || Bitmap::new(1, 1, vec![0, 0, 0, 255]);
+        for i in 0..128 {
+            cache.insert(PathBuf::from(format!("p{i}")), bitmap());
+        }
+        assert_eq!(cache.len(), 128);
+        assert!(cache.get(Path::new("p0")).is_some());
+        cache.insert(PathBuf::from("p128"), bitmap());
+        assert_eq!(cache.len(), 128);
+        assert!(cache.contains(Path::new("p0")), "recently touched entry must stay");
+        assert!(!cache.contains(Path::new("p1")), "oldest untouched entry must be evicted");
+        cache.insert(PathBuf::from("p0"), bitmap());
+        assert_eq!(cache.len(), 128);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn thumbnail_requests_cap_batches_invalidate_generations_and_negative_cache() {
+        let mut v = FilesView::fixture();
+        let folder = v.browser.folder().to_path_buf();
+        v.browser.set_entries((0..12).map(|i| Entry { name: format!("img{i}.png"), path: folder.join(format!("img{i}.png")), folder: false, hidden: false, size: Some(1), modified: None }).collect());
+        v.viewport.set((1400.0, 900.0));
+        v.set_view_mode(ViewMode::Grid);
+        let (old_gen, first) = v.thumbnail_requests(1400.0, 900.0);
+        assert_eq!(first.len(), MAX_THUMBNAIL_BATCH);
+        let (_, rest) = v.thumbnail_requests(1400.0, 900.0);
+        assert_eq!(rest.len(), 12 - MAX_THUMBNAIL_BATCH);
+        assert!(first.iter().all(|p| !rest.contains(p)), "batches must be disjoint");
+        assert!(v.thumbnail_requests(1400.0, 900.0).1.is_empty(), "all pending paths are now admitted");
+        v.clear_thumbnails();
+        assert_ne!(old_gen, v.thumb_generation());
+        assert!(!v.apply_thumbnail(old_gen, first[0].clone(), Ok(Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![0, 0, 0, 255] }))));
+        let (gen, fresh) = v.thumbnail_requests(1400.0, 900.0);
+        assert_eq!(fresh.len(), MAX_THUMBNAIL_BATCH);
+        assert!(!v.apply_thumbnail(gen, fresh[0].clone(), Err("unsupported".into())));
+        // Fresh view: one failure is negatively cached and not retried.
+        let mut one = FilesView::fixture();
+        one.browser.set_entries(vec![Entry { name: "a.png".into(), path: folder.join("a.png"), folder: false, hidden: false, size: None, modified: None }]);
+        one.set_view_mode(ViewMode::Grid);
+        let (g1, req) = one.thumbnail_requests(1000.0, 680.0);
+        assert_eq!(req.len(), 1);
+        assert!(!one.apply_thumbnail(g1, req[0].clone(), Err("bad".into())));
+        assert!(one.thumbnail_requests(1000.0, 680.0).1.is_empty());
+        // Duplicate completion for a consumed admission is rejected.
+        assert!(!one.apply_thumbnail(g1, req[0].clone(), Err("bad".into())));
+    }
+
+    #[test]
+    fn caption_clusters_do_not_break_before_combining_marks_or_after_viramas() {
+        let chars: Vec<char> = "অনেক স্ক্রিন".chars().collect();
+        let starts = cluster_starts(&chars);
+        assert!(starts.contains(&1), "Bengali letters start clusters");
+        for &at in starts.iter().skip(1) {
+            assert!(!is_extending(chars[at]), "line break before combining mark at {at}");
+            assert!(!is_virama(chars[at - 1]), "line break after virama at {at}");
+            assert_ne!(chars[at - 1], '\u{200D}', "line break after ZWJ at {at}");
+        }
+        assert!(!starts.contains(&2), "the vowel sign after ন must stay with it");
+        let joined: Vec<char> = "ক্ষ".chars().collect();
+        assert_eq!(cluster_starts(&joined), vec![0], "virama keeps the following consonant in the cluster");
+    }
+
+    #[test]
+    fn thumbnail_success_inserts_bitmap_and_clears_on_leave_or_close() {
+        let mut v = FilesView::fixture();
+        let folder = v.browser.folder().to_path_buf();
+        v.browser.set_entries(vec![Entry { name: "a.png".into(), path: folder.join("a.png"), folder: false, hidden: false, size: None, modified: None }]);
+        v.set_view_mode(ViewMode::Grid);
+        let (gen, req) = v.thumbnail_requests(1000.0, 680.0);
+        assert!(v.apply_thumbnail(gen, req[0].clone(), Ok(Some(smooth_platform::image::Pixels { w: 2, h: 1, bgra: vec![255; 8] }))));
+        assert_eq!(v.thumbs.borrow().len(), 1);
+        assert!(v.thumbnail_requests(1000.0, 680.0).1.is_empty());
+        let _ = v.set_view_mode(ViewMode::Details);
+        assert_eq!(v.thumbs.borrow().len(), 0);
+        let _ = v.set_view_mode(ViewMode::Grid);
+        assert!(v.grid_active());
     }
 }

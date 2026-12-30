@@ -57,6 +57,7 @@ pub enum Msg {
     SearchBatch { window: u64, id: u64, batch: smooth_platform::search::SearchBatch },
     SearchDone { window: u64, id: u64, done: smooth_platform::search::SearchDone },
     QuickLookReady { window: u64, id: u64, result: smooth_platform::quicklook::QuickLookResult },
+    ThumbnailBatch { window: u64, generation: u64, results: Vec<(PathBuf, Result<Option<smooth_platform::image::Pixels>, String>)> },
     ArchiveListing { window: u64, id: u64, archive: PathBuf, prefix: Vec<String>, result: Result<smooth_platform::archive::ArchiveListing, smooth_platform::archive::ArchiveError> },
     ArchiveDone { window: u64, action: ArchiveDoneKind, result: Result<PathBuf, smooth_platform::archive::ArchiveError> },
 }
@@ -229,6 +230,23 @@ pub fn files_search(link: &Link, window: u64, id: u64, opts: smooth_platform::se
             batch_link.send(Msg::SearchBatch { window, id, batch });
         });
         link.send(Msg::SearchDone { window, id, done });
+    });
+}
+
+/// Decode one visible Grid batch on a single serialized worker. The caller admits at most one
+/// batch per window; cancellation is checked by the platform helper around read and WIC decode.
+pub fn files_thumbnail_batch(link: &Link, window: u64, generation: u64, paths: Vec<PathBuf>, cancel: Arc<std::sync::atomic::AtomicBool>) {
+    let link = link.clone();
+    util::thread("files-thumbs", move || {
+        let mut results = Vec::with_capacity(paths.len());
+        for path in paths {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let result = smooth_platform::quicklook::thumbnail(&path, 256, &cancel);
+            results.push((path, result));
+        }
+        link.send(Msg::ThumbnailBatch { window, generation, results });
     });
 }
 

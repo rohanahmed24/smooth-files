@@ -189,6 +189,33 @@ pub fn decode_image_bytes(bytes: &[u8], max_dim: u32) -> windows::core::Result<(
     }
 }
 
+/// Decode a Grid thumbnail without ever locking the source file. The shared-read handle is closed
+/// before WIC sees the bytes, and `max_dim` bounds the retained bitmap size.
+pub fn thumbnail(path: &Path, max_dim: u32, cancel: &AtomicBool) -> Result<Option<Pixels>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let bytes = {
+        let handle = open_shared_read(path).map_err(|e| e.to_string())?;
+        let (size, _) = handle_meta(handle.0);
+        if size == 0 || size > MAX_IMAGE_FILE_BYTES {
+            return Ok(None);
+        }
+        let Some(bytes) = read_bounded(handle.0, MAX_IMAGE_FILE_BYTES as usize, cancel)? else {
+            return Ok(None);
+        };
+        bytes
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let (pixels, _, _) = decode_image_bytes(&bytes, max_dim.min(512)).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    Ok(Some(pixels))
+}
+
 fn summarize_folder(dir: &Path, cancel: &AtomicBool) -> Result<Option<FolderSummary>, String> {
     if cancel.load(Ordering::Acquire) {
         return Ok(None);
@@ -458,5 +485,34 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         assert!(load_preview(&file, false, 800, &cancelled).is_none());
         assert!(load_preview(&dir, true, 800, &cancelled).is_none());
+    }
+    #[test]
+    fn thumbnail_decodes_on_fresh_thread_and_uses_non_locking_shared_read() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.parent().unwrap().parent().unwrap().join("target").join("v04-verification").join("ui");
+        let dir = base.join(format!("thumbnail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("gradient.png");
+        let pixels = Pixels { w: 96, h: 64, bgra: (0..96 * 64).flat_map(|i| [i as u8, (i * 3) as u8, (i * 7) as u8, 255]).collect() };
+        {
+            let _com = ComGuard::enter();
+            save_png(&path, &pixels).unwrap();
+        }
+        // Hold the exact shared-read handle used by the thumbnail path while renaming/rewriting the
+        // source; a share violation fails immediately on Windows.
+        let held = open_shared_read(&path).expect("shared open");
+        std::fs::OpenOptions::new().write(true).open(&path).expect("concurrent write open must not be blocked");
+        let renamed = dir.join("renamed.png");
+        std::fs::rename(&path, &renamed).expect("rename must not be blocked by decoder sharing");
+        drop(held);
+        let worker_path = renamed.clone();
+        let cancel = AtomicBool::new(false);
+        let decoded = std::thread::spawn(move || thumbnail(&worker_path, 64, &cancel)).join().unwrap().expect("thumbnail decode");
+        let decoded = decoded.expect("PNG should decode");
+        assert_eq!((decoded.w, decoded.h), (64, 43));
+        assert!(renamed.exists(), "decoded pixels outlive file move");
+        let spent = AtomicBool::new(true);
+        assert!(thumbnail(&renamed, 64, &spent).unwrap().is_none());
     }
 }
